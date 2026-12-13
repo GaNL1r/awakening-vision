@@ -13,6 +13,7 @@
 #include "utils/io/video_save.hpp"
 #include "utils/io/serial_trace.hpp"
 #include "utils/io/timing_csv.hpp"
+#include "utils/plotter.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -176,6 +177,27 @@ int main(int argc, char** argv) {
     if (second_arg) {
         debug = second_arg.value() == "true";
     }
+    // --plot / --plot=<port> / --debug-udp（与 vision-d 的参数名保持一致）：
+    // 打开逐帧曲线发送，独立于 Web 前端是否在运行。
+    bool plot_enabled = false;
+    uint16_t plot_port = 9870;
+    for (int i = 1; i < argc; ++i) {
+        const std::string arg = argv[i] ? argv[i] : "";
+        if (arg == "--plot" || arg == "--debug-udp") {
+            plot_enabled = awakening::utils::set_plot_target();
+        } else if (arg.rfind("--plot=", 0) == 0) {
+            plot_port = 9870;
+            try {
+                plot_port = static_cast<uint16_t>(std::stoi(arg.substr(7)));
+            } catch (...) {
+                plot_port = 9870;
+            }
+            plot_enabled = awakening::utils::set_plot_target("127.0.0.1", plot_port);
+        }
+    }
+    if (plot_enabled) {
+        AWAKENING_INFO("plot: 逐帧曲线已发往 UDP 127.0.0.1:{}（PlotJuggler UDP Server）", plot_port);
+    }
     auto config = YAML::LoadFile(config_path);
     Scheduler s;
     std::atomic<Mode> mode = str_to_Mode(config["mode"].as<std::string>());
@@ -299,7 +321,7 @@ int main(int argc, char** argv) {
     LogCtx log_ctx;
     std::optional<VisionDebugCtx> dbg;
     std::pair<double, double> operator_offset = std::make_pair(0, 0);
-    if (debug) {
+    if (debug || plot_enabled) {
         dbg.emplace();
         dbg->camera_info_ = camera_info;
     }
@@ -340,6 +362,27 @@ int main(int argc, char** argv) {
     // 哨兵（IMU 安装 .Pitch = 0）实机验证为 -1；IMU 倒装的车（如六轮步兵 .Pitch = 180）需要 +1。
     // 首次上车先小角度点动：云台往反方向走就说明这一项要取反（改 config/dong.yaml，无需重编译）。
     const double pitch_sign = config["serial"]["pitch_sign"].as<double>(-1.0);
+    // 下位机线协议版本：18 = 老固件（id1 角 + id2 开火），38 = 新固件（追加 id3 v / id4 a）。
+    // 默认 18，等价于改动前的行为；新车固件支持 v/a 后改成 38 即可，不用重编。
+    const int protocol_version = config["serial"]["protocol"]
+        ? config["serial"]["protocol"].as<int>(18)
+        : 18;
+    if (protocol_version != 18 && protocol_version != 38) {
+        AWAKENING_WARN(
+            "serial.protocol = {} 非法（只支持 18 / 38），按 18 处理", protocol_version
+        );
+    }
+    const auto protocol = protocol_version == 38
+        ? VisionCommand::Protocol::Feedforward38
+        : VisionCommand::Protocol::Legacy18;
+    // 发送边界 a 前馈增益：0 = 不下发加速度。只缩放 id4 的幅值，不影响 very_aimer 内部规划。
+    // 仅 protocol: 38 时有意义；18 模式下 a 参数根本不会上线。
+    const double a_send_gain_yaw = config["a_send_gain"] && config["a_send_gain"]["yaw"]
+        ? config["a_send_gain"]["yaw"].as<double>(0.0)
+        : 0.0;
+    const double a_send_gain_pitch = config["a_send_gain"] && config["a_send_gain"]["pitch"]
+        ? config["a_send_gain"]["pitch"].as<double>(0.0)
+        : 0.0;
     // ---- debug timing CSV: 运行中实时落盘，不改变控制路径 ----
     const bool debug_timing_enable =
         config["debug_timing"] && config["debug_timing"]["enable"].as<bool>(false);
@@ -378,6 +421,13 @@ int main(int argc, char** argv) {
 
     if (serial) {
         AWAKENING_INFO("serial pitch_sign = {} (按实车云台方向在 config/dong.yaml 调整)", pitch_sign);
+        AWAKENING_INFO(
+            "serial protocol = {} B (18 = 老固件 id1/id2，38 = 追加 id3 v / id4 a)，"
+            "a_send_gain yaw = {} pitch = {}",
+            VisionCommand::frame_size(protocol),
+            a_send_gain_yaw,
+            a_send_gain_pitch
+        );
         if (telemetry_gimbal_id <= 0 || telemetry_shoot_id <= 0) {
             AWAKENING_WARN(
                 "serial.telemetry_gimbal_id/shoot_id 未配置：不再解析旧协议回传，"
@@ -496,6 +546,16 @@ int main(int argc, char** argv) {
     const auto serial_tf_offset = direct_telemetry_tf
         ? std::chrono::microseconds(serial_send_to_image_microseconds)
         : std::chrono::microseconds(0);
+    // TimePoseBuffer 为空时会返回单位阵，不能把它当成 yaw=0 的真实姿态。
+    // 串口遥测模式下，只有查询时刻附近存在真实样本才允许建目标/解算。
+    auto gimbal_pose_fresh = [&, direct_telemetry_tf](const TimePoint& query_time) {
+        if (!direct_telemetry_tf) return true;
+        const auto stamp = tf->latest_stamp(SimpleFrame::GIMBAL_ODOM, SimpleFrame::GIMBAL);
+        if (!stamp) return false;
+        const auto age = query_time - *stamp;
+        return age >= std::chrono::milliseconds(-100)
+            && age <= std::chrono::milliseconds(100);
+    };
     auto serial_rx_counter = std::make_shared<std::atomic<int>>(0);
     if (direct_telemetry_tf) {
         // 直接在 SerialDriver 单 IO 线程入 TF：按单次 USB 读取批次取最新帧并打接收时刻，
@@ -679,6 +739,18 @@ int main(int argc, char** argv) {
         return std::make_tuple(std::optional<DetIo::second_type>(std::move(r)));
     });
 
+    struct RawArmorTimingObs {
+        std::int64_t t_img_ns = 0;
+        cv::Point2f center { 0.0f, 0.0f };
+        double yaw_camera_deg = 0.0;
+        double pitch_camera_deg = 0.0;
+        int target_number = -1;
+        int armor_count = 0;
+        bool valid = false;
+    };
+    std::mutex raw_armor_timing_mutex;
+    RawArmorTimingObs raw_armor_timing_obs;
+
     const bool vision_d_plan_loop = very_aimer.uses_vision_d_mpc();
     auto plan_signal = std::make_shared<runtime::FramePlanLoop::Signal>();
     std::mutex solver_mutex;
@@ -692,6 +764,18 @@ int main(int argc, char** argv) {
         if (io.armors) {
             for (const auto& armors_raw: io.armors.value()) {
                 auto armors = armors_raw;
+                if (!gimbal_pose_fresh(armors.timestamp)) {
+                    utils::dt_once(
+                        []() {
+                            AWAKENING_WARN(
+                                "armor_tracker: waiting for fresh gimbal telemetry; "
+                                "skip target initialization/update"
+                            );
+                        },
+                        std::chrono::seconds(1)
+                    );
+                    continue;
+                }
                 auto is_ally = [&](const auto& obj) {
                     return (enemy_color == EnemyColor::BLUE
                             && obj.color == auto_aim::ArmorColor::RED)
@@ -706,6 +790,58 @@ int main(int argc, char** argv) {
                     std::remove_if(armors.lights.begin(), armors.lights.end(), is_ally),
                     armors.lights.end()
                 );
+                // 时间标定只使用原始检测，不能混入 EKF 的滞后或换板状态。
+                if (debug_timing_enable) {
+                    RawArmorTimingObs obs;
+                    obs.t_img_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        armors.timestamp.time_since_epoch()
+                    ).count();
+                    obs.armor_count = static_cast<int>(armors.armors.size());
+                    const auto principal = cv::Point2f(
+                        static_cast<float>(camera_info.camera_matrix.at<double>(0, 2)),
+                        static_cast<float>(camera_info.camera_matrix.at<double>(1, 2))
+                    );
+                    float best_dist = std::numeric_limits<float>::max();
+                    for (auto& armor: armors.armors) {
+                        if (armor.number == auto_aim::ArmorClass::UNKNOWN
+                            || armor.color == auto_aim::ArmorColor::NONE
+                            || armor.color == auto_aim::ArmorColor::PURPLE)
+                        {
+                            continue;
+                        }
+                        try {
+                            const auto& kp = armor.key_points.landmarks();
+                            const cv::Point2f center =
+                                (kp[auto_aim::ArmorKeyPointsIndex::LEFT_TOP]
+                                 + kp[auto_aim::ArmorKeyPointsIndex::LEFT_BOTTOM]
+                                 + kp[auto_aim::ArmorKeyPointsIndex::RIGHT_BOTTOM]
+                                 + kp[auto_aim::ArmorKeyPointsIndex::RIGHT_TOP])
+                                * 0.25f;
+                            const float dist = cv::norm(center - principal);
+                            if (dist >= best_dist) continue;
+                            best_dist = dist;
+                            const auto normalized = utils::undistort_point(
+                                camera_info.camera_matrix,
+                                camera_info.distortion_coefficients,
+                                center
+                            );
+                            obs.center = center;
+                            // Camera CV: x右/y下/z前；physics: x前/y左/z上。
+                            obs.yaw_camera_deg = angles::to_degrees(
+                                std::atan2(-static_cast<double>(normalized.x), 1.0)
+                            );
+                            obs.pitch_camera_deg = angles::to_degrees(std::atan2(
+                                -static_cast<double>(normalized.y),
+                                std::sqrt(1.0 + static_cast<double>(normalized.x) * normalized.x)
+                            ));
+                            obs.target_number = static_cast<int>(armor.number);
+                            obs.valid = true;
+                        } catch (...) {
+                        }
+                    }
+                    std::lock_guard<std::mutex> raw_lock(raw_armor_timing_mutex);
+                    raw_armor_timing_obs = obs;
+                }
                 auto camera_cv_in_odom = tf->pose_a_in_b(
                     SimpleFrame(armors.frame_id),
                     SimpleFrame::ODOM,
@@ -819,7 +955,8 @@ int main(int argc, char** argv) {
             tf->pose_a_in_b(SimpleFrame::SHOOT, SimpleFrame::GIMBAL_ODOM, solver_tf_now);
         auto gimbal_in_gimbal_odom =
             tf->pose_a_in_b(SimpleFrame::GIMBAL, SimpleFrame::GIMBAL_ODOM, solver_tf_now);
-        if (a_target.check()) {
+        const bool solver_gimbal_pose_ok = gimbal_pose_fresh(solver_tf_now);
+        if (solver_gimbal_pose_ok && a_target.check()) {
             command_target_key = std::to_underlying(a_target.target_number);
             very_aimer.set_operator_offset(operator_offset);
             cmd = very_aimer.very_aim(
@@ -830,7 +967,7 @@ int main(int argc, char** argv) {
                 gimbal_in_gimbal_odom
             );
 
-        } else if (r_target.check()) {
+        } else if (solver_gimbal_pose_ok && r_target.check()) {
             command_target_key = 1000;
             rune_aimer.set_operator_offset(operator_offset);
             cmd =
@@ -848,6 +985,22 @@ int main(int argc, char** argv) {
                 sample.wall_time_us = std::chrono::duration_cast<std::chrono::microseconds>(
                                           std::chrono::system_clock::now().time_since_epoch()
                                       ).count();
+                {
+                    std::lock_guard<std::mutex> raw_lock(raw_armor_timing_mutex);
+                    const auto& raw = raw_armor_timing_obs;
+                    sample.raw_obs_t_img_ns = raw.t_img_ns;
+                    sample.raw_obs_valid = raw.valid ? 1 : 0;
+                    sample.raw_obs_center_u = raw.center.x;
+                    sample.raw_obs_center_v = raw.center.y;
+                    sample.raw_obs_yaw_camera_deg = raw.yaw_camera_deg;
+                    sample.raw_obs_pitch_camera_deg = raw.pitch_camera_deg;
+                    sample.raw_obs_target_number = raw.target_number;
+                    sample.raw_obs_armor_count = raw.armor_count;
+                }
+                if (a_target.check()) {
+                    sample.target_vyaw = a_target.get_target_state().vyaw();
+                    sample.last_match_id = a_target.last_match_id;
+                }
                 const auto to_ns = [](const TimePoint& t) {
                     return std::chrono::duration_cast<std::chrono::nanoseconds>(
                                t.time_since_epoch()
@@ -896,7 +1049,7 @@ int main(int argc, char** argv) {
                         );
                         sample.gimbal_yaw_img_deg = angles::to_degrees(rpy_img[2]);
                         sample.gimbal_pitch_img_deg = -angles::to_degrees(rpy_img[1]);
-                        sample.tf_img_valid = 1;
+                        sample.tf_img_valid = gimbal_pose_fresh(t_img) ? 1 : 0;
                     } catch (...) {
                         sample.tf_img_valid = 0;
                     }
@@ -1037,7 +1190,8 @@ int main(int argc, char** argv) {
 
         if (serial) {
             // 下位机（control-2026）只接受「长度 + ID」帧：
-            // 每帧 18 字节 = id1{float yaw, float pitch} + id2{int32 fire_flag}。
+            // 18 字节 = id1{float yaw, float pitch} + id2{int32 fire_flag}（serial.protocol: 18）
+            // 38 字节 = 再追加 id3{v_yaw, v_pitch} + id4{a_yaw, a_pitch}（serial.protocol: 38）
             // 角度是绝对角（度）：yaw 同向；视觉 pitch 抬头为正，固件 IMU Pitch 抬头为负，
             // 因此只在发送边界乘 pitch_sign（见 config/dong.yaml，哨兵实机验证为 -1）。
             //
@@ -1048,6 +1202,12 @@ int main(int argc, char** argv) {
             const bool raw_target = cmd.appear && cmd.is_valid();
             const float raw_yaw_deg = static_cast<float>(cmd.yaw);
             const float raw_pitch_deg = static_cast<float>(pitch_sign * cmd.pitch);
+            // v/a 前馈：只在 protocol: 38 时真正上线；18 模式下 encode 会忽略这几个参数。
+            const float raw_v_yaw_deg_s = static_cast<float>(cmd.v_yaw);
+            const float raw_v_pitch_deg_s = static_cast<float>(pitch_sign * cmd.v_pitch);
+            const float raw_a_yaw_deg_s2 = static_cast<float>(cmd.a_yaw * a_send_gain_yaw);
+            const float raw_a_pitch_deg_s2 =
+                static_cast<float>(pitch_sign * cmd.a_pitch * a_send_gain_pitch);
             const double target_distance_m = raw_target
                 ? (cmd.aim_point.pose.translation() - shoot_in_gimbal_odom.translation()).norm()
                 : 0.0;
@@ -1098,19 +1258,24 @@ int main(int argc, char** argv) {
                 const float guarded_yaw_deg = static_cast<float>(guarded.yaw_deg);
                 const float guarded_pitch_deg = static_cast<float>(guarded.pitch_deg);
                 const auto hold =
-                    VisionCommand::encode_hold(guarded_yaw_deg, guarded_pitch_deg);
+                    VisionCommand::encode_hold(guarded_yaw_deg, guarded_pitch_deg, protocol);
                 command_accepted = serial->set_latest_command(
                     guarded.tracking
                         ? VisionCommand::encode(
                               guarded_yaw_deg,
                               guarded_pitch_deg,
-                              guarded.fire
+                              guarded.fire,
+                              raw_v_yaw_deg_s,
+                              raw_v_pitch_deg_s,
+                              raw_a_yaw_deg_s2,
+                              raw_a_pitch_deg_s2,
+                              protocol
                           )
                         : hold,
                     hold
                 );
             } else {
-                auto idle = VisionCommand::encode_idle();
+                auto idle = VisionCommand::encode_idle(protocol);
                 command_accepted = serial->set_latest_command(idle, idle);
             }
 
@@ -1134,8 +1299,11 @@ int main(int argc, char** argv) {
                 const Vec3 aim_pos = cmd.appear
                     ? cmd.aim_point.pose.translation()
                     : Vec3(0.0, 0.0, 0.0);
+                const double aim_bearing_deg = cmd.appear
+                    ? angles::to_degrees(std::atan2(aim_pos.y(), aim_pos.x()))
+                    : 0.0;
                 AWAKENING_INFO(
-                    "Vision command: profile={} serial_ready={} raw_target={} tracking={} fire={} guard={} distance_m={} raw_yaw_deg={} raw_pitch_deg={} tx_yaw_deg={} tx_pitch_deg={} select_id={} target_yaw_deg={} target_pitch_deg={} aim_x={} aim_y={} aim_z={} match_count={} target_class={}",
+                    "Vision command: profile={} serial_ready={} raw_target={} tracking={} fire={} guard={} distance_m={} raw_yaw_deg={} raw_pitch_deg={} tx_yaw_deg={} tx_pitch_deg={} select_id={} match_id={} target_vyaw={} target_yaw_deg={} target_pitch_deg={} aim_x={} aim_y={} aim_z={} aim_bearing_deg={} match_count={} target_class={}",
                     command_guard_profile,
                     command_accepted,
                     raw_target,
@@ -1148,11 +1316,14 @@ int main(int argc, char** argv) {
                     guarded.yaw_deg,
                     guarded.pitch_deg,
                     cmd.select_id,
+                    a_target.last_match_id,
+                    a_target.get_target_state().vyaw(),
                     cmd.target_yaw,
                     cmd.target_pitch,
                     aim_pos.x(),
                     aim_pos.y(),
                     aim_pos.z(),
+                    aim_bearing_deg,
                     a_target.last_match_count,
                     string_by_armor_class(a_target.target_number)
                 );
@@ -1202,7 +1373,8 @@ int main(int argc, char** argv) {
             cmd.timestamp - serial_tf_offset
         );
         cmd.aim_point.transform(old_in_camera_cv, std::to_underlying(SimpleFrame::CAMERA_CV));
-        if (dbg && is_web_running()) {
+        if (dbg) {
+            // 仅开 --plot 时没有 Web 前端也必须更新，否则曲线里的 yaw/pitch/控制量全是常数。
             dbg->gimbal_cmd.set(cmd);
         }
     };
@@ -1242,7 +1414,7 @@ int main(int argc, char** argv) {
     if (dbg) {
         s.add_rate_source<>("debug", 45.0, [&]() {
             auto __armor_target = armor_target.read();
-            if (is_web_running()) {
+            if (is_web_running() || plot_enabled) {
                 static Web web;
                 dbg->type =
                     (mode == Mode::AutoAim) ? VisionDebugCtx::AUTO_AIM : VisionDebugCtx::AUTO_BUFF;
@@ -1252,7 +1424,10 @@ int main(int argc, char** argv) {
                 __armor_target.write_log(current_select_id);
                 __rune_target.write_log();
                 wheel_odometry.write_log();
-                auto img_now = dbg->img_frame.get().timestamp;
+                // 只有 Web 前端在跑时图像才会进 dbg->img_frame；否则用当前时间兜底，
+                // 避免拿默认时间戳去查 TF。
+                auto img_now =
+                    is_web_running() ? dbg->img_frame.get().timestamp : Clock::now();
                 dbg->armor_target.set(__armor_target);
                 dbg->rune_target.set(__rune_target);
                 dbg->auto_aim_fsm_state.set(auto_aim_fsm_controller.get_state());
@@ -1278,14 +1453,17 @@ int main(int argc, char** argv) {
                 dbg->odom_in_camera_cv.set(odom_in_camera_cv);
                 dbg->bullet_positions.set(bullet_poss);
                 web.write_debug_data(dbg.value());
-                auto img = dbg->img_frame.get();
-                auto debug_img = img.src_img.clone();
-                if (img.format == PixelFormat::RGB) {
-                    cv::cvtColor(debug_img, debug_img, cv::COLOR_RGB2BGR);
-                }
-                if (!debug_img.empty()) {
-                    web.draw(debug_img, dbg.value());
-                    web.write_shm(debug_img);
+                // 只有 Web 前端在跑才需要调试图；仅开 --plot 时省掉克隆、绘制与 JPEG 编码。
+                if (is_web_running()) {
+                    auto img = dbg->img_frame.get();
+                    auto debug_img = img.src_img.clone();
+                    if (img.format == PixelFormat::RGB) {
+                        cv::cvtColor(debug_img, debug_img, cv::COLOR_RGB2BGR);
+                    }
+                    if (!debug_img.empty()) {
+                        web.draw(debug_img, dbg.value());
+                        web.write_shm(debug_img);
+                    }
                 }
             }
 

@@ -587,6 +587,9 @@ std::vector<std::pair<int, Armor>> ArmorTarget::match_armor(
     for (int j = 0; j < n_obs; ++j) {
         bool in_gate = false;
         double min_total_cost = std::numeric_limits<double>::max();
+        double min_center_err = 0.0, min_angle_err = 0.0, min_side_length_err = 0.0;
+        int min_cost_id = -1;
+        cv::Point2f min_cp(0, 0), min_cm(0, 0);
         for (std::size_t i = 0; i < maybe_visible.size(); ++i) { //抽象为4边形和4边形匹配
             const int id = maybe_visible[i];
 
@@ -641,10 +644,27 @@ std::vector<std::pair<int, Armor>> ArmorTarget::match_armor(
             }
             if (total_cost < min_total_cost) {
                 min_total_cost = total_cost;
+                min_center_err = center_err;
+                min_angle_err = angle_err;
+                min_side_length_err = side_length_err;
+                min_cost_id = id;
+                min_cp = cp;
+                min_cm = cm;
             }
         }
         if (!in_gate) {
-            AWAKENING_WARN("match out of gate min total cost: {}", min_total_cost);
+            AWAKENING_WARN(
+                "match out of gate min total cost: {} id={} center_px={} angle_rad={} side_ratio={} pred_center=({}, {}) meas_center=({}, {})",
+                min_total_cost,
+                min_cost_id,
+                min_center_err,
+                min_angle_err,
+                min_side_length_err,
+                min_cp.x,
+                min_cp.y,
+                min_cm.x,
+                min_cm.y
+            );
         }
     }
     for (auto [obs, i]: dta_utils::greedy_match(cost, n_obs, maybe_visible.size(), MAX_COST)) {

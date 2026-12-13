@@ -7,11 +7,14 @@
 #include "utils/logger.hpp"
 #include "utils/utils.hpp"
 #include <cmath>
+#include <chrono>
 #include <cstdlib>
 #include <limits>
 #include <memory>
 #include <optional>
+#include <sstream>
 #include <stdexcept>
+#include <string>
 #include <utility>
 #include <vector>
 namespace awakening::auto_aim {
@@ -42,6 +45,17 @@ struct VeryAimer::Impl {
         double fire_delay_max;
         double max_yaw_acc;
         double max_pitch_acc;
+        // TinyMPC 的 ADMM 迭代预算，和加速度上下限是两回事：
+        // 它不构成任何硬约束，只是"算到多少步就停"。设小了会把未收敛的迭代点当解交出去
+        // （status=11，x 基本停在 x0、u≈0），表现为命令原地不动。
+        int mpc_max_iter = 60;
+        // 下发取第几个节点（-1 = 自动取 sample_horizon/2，对齐 vision-d 的 index 50/100）
+        int mpc_out_index = -1;
+        // MPC 单独的加速度上限（<=0 表示沿用 max_yaw_acc / max_pitch_acc）。
+        // 和 max_yaw_acc 分开是因为 limit 只需"参考本身可行"，而 MPC 还要在这个授权内做闭环，
+        // 授权越紧它越容易一直贴着上界打（表现为 a 方波、手感发涩）。
+        double mpc_max_yaw_acc = -1.0;
+        double mpc_max_pitch_acc = -1.0;
         double prediction_delay;
         double aim_center_more_prediction_time;
         double shooting_range_h;
@@ -51,6 +65,16 @@ struct VeryAimer::Impl {
         double min_enable_yaw_deg;
         MpcMode mpc_mode = MpcMode::VisionD;
         double gimbal_response_delay_ms = 0.0;
+        // 实际云台到位门控：只有云台真实 yaw 进入目标窗口并保持一段时间才允许开火
+        double fire_gate_yaw_enter_deg = 0.5;
+        double fire_gate_yaw_exit_deg = 0.8;
+        double fire_gate_hold_ms = 10.0;
+        bool fire_gate_enable = true;   // 开火门控总开关：false 时完全跳过 yaw 到位门控
+        // 下发角的速率保护（deg/s）。<=0 关闭（默认，行为与改动前完全一致）。
+        // 重建帧（换板/重捕，this_id 变化）eval_time 归零，cmd = p(0) + cp0 直接等于新瞄点，
+        // build_limit 只限制相对量 p，管不住这一下，于是命令出现单帧阶跃（曲线上的尖峰）。
+        // 这里对最终下发角再限一次速率，把它摊成 2~6 帧的斜坡；换板本身该走的角度照走，只是不再跳。
+        double cmd_rate_limit_dps = -1.0;
 
         void load(const YAML::Node& config) {
             sample_total_time = config["sample_total_time"].as<double>();
@@ -59,6 +83,12 @@ struct VeryAimer::Impl {
             fire_delay_max = config["fire_delay_max"].as<double>();
             max_yaw_acc = config["max_yaw_acc"].as<double>();
             max_pitch_acc = config["max_pitch_acc"].as<double>();
+            mpc_max_iter = config["mpc_max_iter"] ? config["mpc_max_iter"].as<int>() : 60;
+            mpc_out_index = config["mpc_out_index"] ? config["mpc_out_index"].as<int>() : -1;
+            mpc_max_yaw_acc =
+                config["mpc_max_yaw_acc"] ? config["mpc_max_yaw_acc"].as<double>() : -1.0;
+            mpc_max_pitch_acc =
+                config["mpc_max_pitch_acc"] ? config["mpc_max_pitch_acc"].as<double>() : -1.0;
             prediction_delay = config["prediction_delay"].as<double>();
             aim_center_more_prediction_time =
                 config["aim_center_more_prediction_time"].as<double>();
@@ -71,6 +101,28 @@ struct VeryAimer::Impl {
             gimbal_response_delay_ms = config["gimbal_response_delay_ms"]
                 ? config["gimbal_response_delay_ms"].as<double>()
                 : 0.0;
+            fire_gate_yaw_enter_deg = config["fire_gate_yaw_enter_deg"]
+                ? config["fire_gate_yaw_enter_deg"].as<double>()
+                : 0.5;
+            fire_gate_yaw_exit_deg = config["fire_gate_yaw_exit_deg"]
+                ? config["fire_gate_yaw_exit_deg"].as<double>()
+                : 0.8;
+            fire_gate_hold_ms =
+                config["fire_gate_hold_ms"] ? config["fire_gate_hold_ms"].as<double>() : 10.0;
+            fire_gate_enable =
+                config["fire_gate_enable"] ? config["fire_gate_enable"].as<bool>() : true;
+            cmd_rate_limit_dps = config["cmd_rate_limit_dps"]
+                ? config["cmd_rate_limit_dps"].as<double>()
+                : -1.0;
+            if (!std::isfinite(fire_gate_yaw_enter_deg) || !std::isfinite(fire_gate_yaw_exit_deg)
+                || !std::isfinite(fire_gate_hold_ms) || fire_gate_yaw_enter_deg <= 0.0
+                || fire_gate_yaw_exit_deg < fire_gate_yaw_enter_deg || fire_gate_hold_ms < 0.0
+                || fire_gate_hold_ms > 100.0)
+            {
+                throw std::invalid_argument(
+                    "very_aimer: invalid fire gate params (enter <= exit, positive, hold in [0,100] ms)"
+                );
+            }
             if (!std::isfinite(sample_total_time) || sample_total_time <= 0.0
                 || sample_horizon < 2)
             {
@@ -83,6 +135,19 @@ struct VeryAimer::Impl {
             {
                 throw std::invalid_argument(
                     "very_aimer: gimbal_response_delay_ms must be finite and in [0, 100]"
+                );
+            }
+            if (mpc_max_iter < 1 || mpc_max_iter > 1000) {
+                throw std::invalid_argument("very_aimer: mpc_max_iter must be in [1, 1000]");
+            }
+            if (mpc_out_index != -1 && (mpc_out_index < 1 || mpc_out_index > 2000)) {
+                throw std::invalid_argument(
+                    "very_aimer: mpc_out_index must be -1 (auto) or in [1, 2000]"
+                );
+            }
+            if (cmd_rate_limit_dps > 2000.0) {
+                throw std::invalid_argument(
+                    "very_aimer: cmd_rate_limit_dps must be <=0 (off) or <= 2000"
                 );
             }
         }
@@ -98,16 +163,25 @@ struct VeryAimer::Impl {
             const int horizon =
                 params_.sample_horizon % 2 == 0 ? params_.sample_horizon : params_.sample_horizon + 1;
             MPCType::Params mpc_p {
-                .yaw_max_acc = (float)params_.max_yaw_acc,
-                .pitch_max_acc = (float)params_.max_pitch_acc,
+                // 可用 mpc_max_yaw_acc / mpc_max_pitch_acc 单独收紧 MPC 的加速度授权；
+                // 不写就沿用 max_yaw_acc / max_pitch_acc，行为与之前一致。
+                .yaw_max_acc = (float)(params_.mpc_max_yaw_acc > 0.0 ? params_.mpc_max_yaw_acc
+                                                                     : params_.max_yaw_acc),
+                .pitch_max_acc = (float)(params_.mpc_max_pitch_acc > 0.0
+                                             ? params_.mpc_max_pitch_acc
+                                             : params_.max_pitch_acc),
                 .horizon = horizon,
                 .dt = params_.sample_total_time / horizon,
-                .max_iter = 10,
+                .max_iter = params_.mpc_max_iter,
             };
             mpc_traj_ = MPCType::create(mpc_p);
             AWAKENING_INFO(
-                "very_aimer: using MpcTrajectory (mpc_mode={}, gimbal_response_delay_ms={})",
+                "very_aimer: using MpcTrajectory (mpc_mode={}, max_iter={}, yaw_acc={}, out_index={}, "
+                "gimbal_response_delay_ms={})",
                 VeryAimer::mpc_mode_name(params_.mpc_mode),
+                params_.mpc_max_iter,
+                mpc_p.yaw_max_acc,
+                params_.mpc_out_index,
                 params_.gimbal_response_delay_ms
             );
         }
@@ -401,6 +475,15 @@ struct VeryAimer::Impl {
     dta_utils::ControlPoint aim_center_target_traj_cp0_;
     double last_fly_time_ = 0.0;
     int last_select_ = -1;
+    // 下发角速率保护用的上一次下发值（只在 cmd_rate_limit_dps > 0 时生效）
+    double last_out_yaw_deg_ = 0.0;
+    double last_out_pitch_deg_ = 0.0;
+    TimePoint last_out_time_ {};
+    bool has_last_out_ = false;
+    // 实际云台门控状态：进入窗口后开始计时，离开退出窗口才复位
+    bool fire_gate_active_ = false;
+    std::chrono::steady_clock::time_point fire_gate_since_{};
+    std::chrono::steady_clock::time_point last_gate_block_log_{};
     VeryAimDebugInfo debug_;
     [[nodiscard]] GimbalCmd very_aim(
         const ArmorTarget& _target,
@@ -425,6 +508,10 @@ struct VeryAimer::Impl {
             && shoot_in_gimbal_odom.isApprox(last_input_.shoot_in_gimbal_odom, 1e-2);
         const bool gimbal_pose_same = prev_valid
             && gimbal_in_gimbal_odom.isApprox(last_input_.gimbal_in_gimbal_odom, 1e-2);
+        // 只有第一次进入（或上一帧无目标）时清一次门控；换板/换目标靠 yaw 误差退出窗口自然复位
+        if (!prev_valid || !params_.fire_gate_enable) {
+            fire_gate_active_ = false;
+        }
         // vision_d 模式对齐新真机哨兵链路：每次调用直接重算前向窗口，不复用旧轨迹插值。
         const bool is_same = !use_vision_d && prev_valid && this_id_same && fsm_same
             && bullet_speed_same && shoot_pose_same && gimbal_pose_same;
@@ -607,11 +694,37 @@ struct VeryAimer::Impl {
                 aim_traj_.clear();
                 build_hold(limit_traj_, aim_traj_, limit_traj_cp0_, horizon, dt);
             }
-            if (!mpc_traj_) {
-                limit_traj_.build_limit(params_.max_yaw_acc, params_.max_pitch_acc, time_in_traj);
-            } else {
+            // 两条路都先做加速度限制。MPC 若直接吃 build_traj 的原始轨迹，换板处是 8deg 阶跃、
+            // 一次限幅都没有，手感天生比 limit 生硬；build_limit 把跳变摊成受 max_yaw_acc 约束的
+            // 过渡段，MPC 再跟踪这条平滑参考。实测关掉它并没有更好，所以固定开启。
+            limit_traj_.build_limit(params_.max_yaw_acc, params_.max_pitch_acc, time_in_traj);
+            if (mpc_traj_) {
                 std::optional<double> x0_yaw_vel;
                 std::optional<double> x0_pitch_vel;
+                // 运行时开关：VA_X0FB=0 退回旧行为（x0 位置取参考，恒 0），方便 A/B。
+                static const bool x0_feedback_on = [] {
+                    const char* env = std::getenv("VA_X0FB");
+                    return !(env != nullptr && std::string(env) == "0");
+                }();
+                std::optional<double> x0_yaw_pos;
+                if (use_vision_d && x0_feedback_on) {
+                    // 参考轨迹首节点恒为 p=0（build_traj 里 gs0.p=0），也就是"云台已经在瞄点上"。
+                    // 换板时瞄点跳 6~8deg 而云台没动，这个假 0 会让 MPC 直接输出瞄点，位置环
+                    // 硬拉一个大阶跃；稳态时又永远没有误差可纠，只能靠位置环，卡在 0.5~0.8deg。
+                    // 这里按 vision-d 的 yaw_x0 = state.yaw - yaw0 把真实误差接进去：
+                    // 换板后 MPC 必须从"云台当前所在角"走到瞄点，受 max_yaw_acc 约束，输出是 S 曲线。
+                    // 实测 err 换板瞬间约 ±7.2deg、稳态 0.2~1.5deg，30deg 门限只用来挡异常帧。
+                    const double gimbal_yaw_now = angles::normalize_angle(
+                        utils::matrix2rpy<double>(
+                            gimbal_in_gimbal_odom.linear(), utils::RPYOrder::ZYX
+                        )[2]
+                    );
+                    const double yaw_err =
+                        angles::shortest_angular_distance(limit_traj_cp0_.yaw, gimbal_yaw_now);
+                    if (std::abs(yaw_err) < angles::from_degrees(30.0)) {
+                        x0_yaw_pos = yaw_err;
+                    }
+                }
                 if (use_vision_d) {
                     if (traj_built) {
                         // 对齐 vision-d reference_mode：初始速度只从当前板的连续轨迹中心差分求取，
@@ -658,7 +771,8 @@ struct VeryAimer::Impl {
                         time_in_traj,
                         use_vision_d,
                         x0_yaw_vel,
-                        x0_pitch_vel
+                        x0_pitch_vel,
+                        x0_yaw_pos
                     ))
                 {
                     AWAKENING_ERROR("very_aimer: mpc solve failed");
@@ -760,7 +874,13 @@ struct VeryAimer::Impl {
             }
         }
 
-        const double eval_time = use_vision_d ? (2.0 * dt) : time_in_traj;
+        // 输出节点：vision-d 主 planner 是 HORIZON=100 / DT=0.01 / 输出 index=50，即"提前 0.5 s
+        // 的设定值"。移植版原来取第 2 个节点(10 ms)，位置环只拿到 10 ms 提前量，只能几度每秒地爬。
+        // 这里按同样的"半时域"取，可用 mpc_out_index 覆盖。
+        const int out_node = use_vision_d
+            ? (params_.mpc_out_index > 0 ? params_.mpc_out_index : std::max(1, params_.sample_horizon / 2))
+            : 0;
+        const double eval_time = use_vision_d ? (out_node * dt) : time_in_traj;
         const bool use_center_target = fsm == AutoAimFsm::AIM_WHOLE_CAR_CENTER;
         const dta_utils::ControlPoint& target_traj_cp0 =
             use_center_target ? aim_center_target_traj_cp0_ : limit_traj_cp0_;
@@ -781,18 +901,17 @@ struct VeryAimer::Impl {
         };
         dta_utils::GimbalState control;
         if (use_vision_d) {
-            // 对齐 vision-d 6 参 Planner::plan + 下发外推：
-            // 取第 1 步 (+dt) 的位置和速度、u(0, 0) 的加速度，位置再外推 1 步到 +2*dt（dt=0.01s 即 +20ms）。
-            const auto step0 = mpc_traj_->step_state(0);
-            const auto step1 = mpc_traj_->step_state(1);
-            control.yaw_state.p = step1.yaw_state.p + dt * step1.yaw_state.v;
-            control.yaw_state.v = step1.yaw_state.v;
-            control.yaw_state.a = step0.yaw_state.a;
-            control.pitch_state.p = step1.pitch_state.p + dt * step1.pitch_state.v;
-            control.pitch_state.v = step1.pitch_state.v;
-            control.pitch_state.a = step0.pitch_state.a;
+            // 位置、速度、加速度三路取同一个节点，避免时基互相矛盾。
+            // 节点取半时域（vision-d 的 index 50 / 100），位置设定值才有足够的提前量让位置环跟。
+            const auto out_state = mpc_traj_->step_state(static_cast<size_t>(out_node));
+            control.yaw_state.p = out_state.yaw_state.p;
+            control.yaw_state.v = out_state.yaw_state.v;
+            control.yaw_state.a = out_state.yaw_state.a;
+            control.pitch_state.p = out_state.pitch_state.p;
+            control.pitch_state.v = out_state.pitch_state.v;
+            control.pitch_state.a = out_state.pitch_state.a;
         } else {
-            control = get_control(time_in_traj);
+            control = get_control(eval_time);
         }
         //控制轨迹，轨迹优化后最优控制（并非最优，下位机实际vel acc 可以基于error和上位机规划叠加）
         double control_yaw = angles::normalize_angle(control.yaw_state.p + limit_traj_cp0_.yaw);
@@ -803,12 +922,53 @@ struct VeryAimer::Impl {
         double target_pitch =
             angles::normalize_angle(target_gimbal_state.pitch_state.p + target_traj_cp0.pitch);
         cmd.timestamp = Clock::now();
+        // 下发角速率保护：重建帧 eval_time 归零，命令会直接等于新瞄点（加速度限幅管不住），
+        // 打开后把它摊成 2~6 帧的斜坡。<=0 时整段跳过，行为与改动前逐位一致。
+        if (params_.cmd_rate_limit_dps > 0.0) {
+            const double dt_out = has_last_out_
+                ? std::clamp(
+                      std::chrono::duration<double>(cmd.timestamp - last_out_time_).count(),
+                      0.0,
+                      0.1
+                  )
+                : 0.0;
+            const double max_step_deg = params_.cmd_rate_limit_dps * dt_out;
+            if (max_step_deg > 0.0) {
+                const double dy = angles::to_degrees(angles::shortest_angular_distance(
+                    angles::from_degrees(last_out_yaw_deg_), control_yaw
+                ));
+                if (std::abs(dy) > max_step_deg) {
+                    control_yaw = angles::from_degrees(
+                        last_out_yaw_deg_ + std::copysign(max_step_deg, dy)
+                    );
+                }
+                const double dp = angles::to_degrees(angles::shortest_angular_distance(
+                    angles::from_degrees(last_out_pitch_deg_), control_pitch
+                ));
+                if (std::abs(dp) > max_step_deg) {
+                    control_pitch = angles::from_degrees(
+                        last_out_pitch_deg_ + std::copysign(max_step_deg, dp)
+                    );
+                }
+            }
+            last_out_yaw_deg_ = angles::to_degrees(control_yaw);
+            last_out_pitch_deg_ = angles::to_degrees(control_pitch);
+            last_out_time_ = cmd.timestamp;
+            has_last_out_ = true;
+        }
         cmd.yaw = angles::to_degrees(control_yaw);
         cmd.v_yaw = angles::to_degrees(control.yaw_state.v);
-        cmd.a_yaw = angles::to_degrees(control.yaw_state.a);
+        cmd.a_yaw = angles::to_degrees(std::clamp(control.yaw_state.a, -params_.max_yaw_acc, params_.max_yaw_acc));  // 剪到规划加速度上限后下发；幅值再由 a_send_gain 缩放
         cmd.pitch = angles::to_degrees(control_pitch);
         cmd.v_pitch = angles::to_degrees(control.pitch_state.v);
-        cmd.a_pitch = angles::to_degrees(control.pitch_state.a);
+        cmd.a_pitch = angles::to_degrees(std::clamp(control.pitch_state.a, -params_.max_pitch_acc, params_.max_pitch_acc));  // 同上
+        if (params_.cmd_rate_limit_dps > 0.0) {
+            // 位置被限速后，v 前馈必须跟着限，否则下位机按未限速的 v 前馈会冲过头、越限更多
+            cmd.v_yaw =
+                std::clamp(cmd.v_yaw, -params_.cmd_rate_limit_dps, params_.cmd_rate_limit_dps);
+            cmd.v_pitch =
+                std::clamp(cmd.v_pitch, -params_.cmd_rate_limit_dps, params_.cmd_rate_limit_dps);
+        }
         cmd.target_yaw = angles::to_degrees(target_yaw);
         cmd.target_pitch = angles::to_degrees(target_pitch);
         cmd.fly_time = last_fly_time_;
@@ -897,6 +1057,50 @@ struct VeryAimer::Impl {
                 //     cmd.no_shoot();
                 // }
             }
+        }
+
+        // 视觉端最后一道开火门控：计划认为可打，还必须等实际云台 yaw 进入目标窗口并保持 10 ms。
+        // 这里必须比较“实际云台 yaw”与“弹丸到达时刻的目标 yaw”，也就是 target_traj 的 t=0 点。
+        // 注意不能用上面的 target_yaw：它在 eval_time=2*dt(20ms) 处，含义是下发给下位机的
+        // 提前量；如果用它做门控，6 rad/s 目标会平白多出约 0.36deg 的门控偏置。
+        const auto gimbal_rpy =
+            utils::matrix2rpy<double>(gimbal_in_gimbal_odom.linear(), utils::RPYOrder::ZYX);
+        const double actual_gimbal_yaw = angles::normalize_angle(gimbal_rpy[2]);
+        const auto gate_target_at_impact = target_traj.Trajectory::state_at(0.0);
+        const double gate_target_yaw =
+            angles::normalize_angle(gate_target_at_impact.yaw_state.p + target_traj_cp0.yaw);
+        const double gate_yaw_error = abs_angle_error(actual_gimbal_yaw, gate_target_yaw);
+        const bool gate_inside =
+            gate_yaw_error < angles::from_degrees(params_.fire_gate_yaw_enter_deg);
+        const bool gate_outside =
+            gate_yaw_error > angles::from_degrees(params_.fire_gate_yaw_exit_deg);
+        const auto gate_now = std::chrono::steady_clock::now();
+        if (gate_outside) {
+            fire_gate_active_ = false;
+        } else if (!fire_gate_active_ && gate_inside) {
+            fire_gate_active_ = true;
+            fire_gate_since_ = gate_now;
+        }
+        const bool gate_ready = !params_.fire_gate_enable
+            || (fire_gate_active_
+                && std::chrono::duration<double>(gate_now - fire_gate_since_).count()
+                    >= params_.fire_gate_hold_ms * 1e-3);
+        const bool planned_fire = cmd.fire_advice;
+        cmd.fire_advice = planned_fire && gate_ready;
+        if (planned_fire && !gate_ready
+            && std::chrono::duration<double>(gate_now - last_gate_block_log_).count() > 0.5)
+        {
+            AWAKENING_INFO(
+                "fire_gate blocked: gimbal_yaw={:.2f} target_yaw={:.2f} err={:.2f} active={} hold_reached={}",
+                angles::to_degrees(actual_gimbal_yaw),
+                angles::to_degrees(gate_target_yaw),
+                angles::to_degrees(gate_yaw_error),
+                fire_gate_active_,
+                fire_gate_active_
+                    && std::chrono::duration<double>(gate_now - fire_gate_since_).count()
+                        >= params_.fire_gate_hold_ms * 1e-3
+            );
+            last_gate_block_log_ = gate_now;
         }
 
         return cmd;

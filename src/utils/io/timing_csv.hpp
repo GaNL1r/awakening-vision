@@ -84,6 +84,19 @@ struct TimingCsvSample {
     int aim_id = -1;
     std::string this_id_change_reason = "none";
     std::string aimer_type = "unknown";
+
+    // 时间延迟标定：未经 Tracker/EKF 的原始图像观测。Solver 1 kHz 重复写同一帧，
+    // 离线按 raw_obs_t_img_ns 去重后与原始 IMU 序列插值对齐。
+    std::int64_t raw_obs_t_img_ns = 0;
+    int raw_obs_valid = 0;
+    double raw_obs_center_u = std::numeric_limits<double>::quiet_NaN();
+    double raw_obs_center_v = std::numeric_limits<double>::quiet_NaN();
+    double raw_obs_yaw_camera_deg = std::numeric_limits<double>::quiet_NaN();
+    double raw_obs_pitch_camera_deg = std::numeric_limits<double>::quiet_NaN();
+    int raw_obs_target_number = -1;
+    int raw_obs_armor_count = 0;
+    double target_vyaw = std::numeric_limits<double>::quiet_NaN();
+    int last_match_id = -1;
 };
 
 class TimingCsvLogger {
@@ -174,7 +187,17 @@ public:
              << s.time_in_traj_s << ','
              << s.aim_id << ','
              << s.this_id_change_reason << ','
-             << s.aimer_type << '\n';
+             << s.aimer_type << ','
+             << s.raw_obs_t_img_ns << ','
+             << s.raw_obs_valid << ','
+             << s.raw_obs_center_u << ','
+             << s.raw_obs_center_v << ','
+             << s.raw_obs_yaw_camera_deg << ','
+             << s.raw_obs_pitch_camera_deg << ','
+             << s.raw_obs_target_number << ','
+             << s.raw_obs_armor_count << ','
+             << s.target_vyaw << ','
+             << s.last_match_id << '\n';
         if (++rows_ % 20 == 0) out_.flush();
     }
 
@@ -197,7 +220,10 @@ private:
              << "target_valid,cmd_appear,cmd_valid,fire,distance_m,fly_time_s,exposure_us,camera_fps,"
              << "bullet_speed,serial_send_to_image_us,mode,tf_img_valid,telemetry_valid,"
              << "this_id_same,fsm_same,bullet_speed_same,shoot_pose_same,gimbal_pose_same,time_in_traj_s,"
-             << "aim_id,this_id_change_reason,aimer_type\n";
+             << "aim_id,this_id_change_reason,aimer_type,"
+             << "raw_obs_t_img_ns,raw_obs_valid,raw_obs_center_u,raw_obs_center_v,"
+             << "raw_obs_yaw_camera_deg,raw_obs_pitch_camera_deg,raw_obs_target_number,"
+             << "raw_obs_armor_count,target_vyaw,last_match_id\n";
     }
 
     std::string path_;

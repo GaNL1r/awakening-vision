@@ -4,13 +4,19 @@ bullet_speed: 21.0
 
 serial:
   enable: true
-  device_name: /dev/serial/by-id/usb-YueLuEmbedded_Vision_Comm_port_3855315E3439-if00
+  device_name: /dev/serial/by-id/usb-YueLuEmbedded_Vision_Comm_port_206C327E4232-if00
   baud_rate: 115200
   char_size: 8
   read_buf_size: 4096
   # 同济协议：回传 ID 1 = 云台姿态（yaw/pitch/roll 度）、2 = 弹速；
   # 发送为 18 字节控制帧（id1 云台角 + id2 开火标志），见 src/utils/drivers/command_protocol.hpp。
   # ID 已对齐 control-2026 的 master_process.c InitParam 注册（gimbal=1, shoot=2）。
+  #
+  # 下发线协议版本（同一份代码跑新车/旧车）：
+  #   18 = 老固件，只有 id1 角 + id2 开火（当前新车固件属于这一类）
+  #   38 = 追加 id3{角速度} + id4{角加速度}，需要固件同时解析这两个 ID
+  # 改这一项不用重编译。固件不认 id3/4 时千万别填 38（按固定 18 字节切帧会错位）。
+  protocol: 18
   telemetry_gimbal_id: 1
   telemetry_shoot_id: 2
   frame_timeout_ms: 1000
@@ -36,12 +42,20 @@ serial:
   # 视觉 pitch（抬头为正）-> 固件 IMU Pitch 的符号，只在发送边界生效。
   # 哨兵（IMU 安装 .Pitch = 0）实机验证为 -1；IMU 倒装的车（如六轮步兵 .Pitch = 180）应改为 1。
   # 首次上车先小角度点动：云台朝反方向走就取反，改这里即可，无需重新编译。
+  # 手眼 R 已补偿遥测 yaw 的 180 度零位差；发送端不再额外加 180 度。
   pitch_sign: -1
 # IMU 时间戳相对图像时间戳的偏移（us）：packet_time = rx_time - serial_send_to_image_microseconds。
 # 负值把 IMU 往后移以补偿相机读出 + USB3 传输延迟（与 omni.yaml=-2500 / leg.yaml=-6000 同方向）；
+# 2026-12-13 +19000us 实验作废：该值来自固定靶模型误用于旋转靶数据，圆周拟合证明该数据时延信噪比不足，无法定标，回退旧值待实车固定靶快摇重标。
 # 2026-11-23 摇云台实测标定：2000 时静止目标相位差 +5.75ms（std=0.537°），改为 -3750 后残差 ~0ms（std=0.086°）。
 serial_send_to_image_microseconds: -3750
 use_sim: false
+
+# 发送边界 a 前馈增益：0 = 完全不下发加速度；扫参范围 0 ~ 0.1，步进 0.005。
+# 只缩放 id4{a_yaw,a_pitch} 的幅值，不改 very_aimer 内部规划；仅 serial.protocol: 38 时生效。
+a_send_gain:
+  yaw: 1
+  pitch: 1
 
 record:
  enable: true
@@ -53,11 +67,21 @@ debug_timing:
 
 tf:
   camera_in_gimbal:
-    t: [0.1243369959333309, -0.00949820524867397, 0.04305656137429936]
-    R: [0.9993236802378205, 0.010992999275633908, -0.03509039872763259, -0.01215028318659872, 0.9993835055584672, -0.03293902603530663, 0.03470666700251979, 0.033343107002723305, 0.9988411707979308]
+    # 2026-12-13 handeye re-solve: session dong-handeye-01 (23 views, 22.png excluded)
+    # rot_rms 0.21 deg, trans_rms 0.0045 m, reproj 0.092 px
+    # note: solved in telemetry/IMU frame; IMU is mounted 180 deg reversed on this car
+    t: [-0.22453743721674954, 0.05966693679765952, 0.012232993530194981]
+    R: [-0.9991039162360721, -0.019309164351789976, -0.037663254423639096,
+        0.020513674891165245, -0.9992817681503672, -0.03186121442656953,
+        -0.03702099004894088, -0.032605275866212494, 0.998782429902271]
   shoot_in_gimbal:
+    # 2026-12-13: 与 camera_in_gimbal 使用同一 GIMBAL/IMU 零位约定。
+    # 相机与枪管近似平行，先复用手眼旋转；否则 very_aimer 会额外回推约 180 度。
+    # t 仍是旧枪口平移初值，后续精测只用于修正小角度与落点。
     t: [0.1,0.0,0.0]
-    R: [1.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,1.0]
+    R: [-0.9991039162360721, -0.019309164351789976, -0.037663254423639096,
+        0.020513674891165245, -0.9992817681503672, -0.03186121442656953,
+        -0.03702099004894088, -0.032605275866212494, 0.998782429902271]
   omin_0_in_big_yaw:
     t: [0.0,0.2,-0.1]
     R: [0.0,-1.0,0.0,1.0,0.0,0.0,0.0,0.0,1.0]
@@ -210,7 +234,7 @@ auto_aim_fsm:
 
 very_aimer:
   # WUST 原版没有 type；当前 constructor 必填，显式 limit 即非 MPC 路径
-  type: mpc
+  type: limit
   # MPC 轨迹复用与取点模式（仅 type: mpc 时生效）：
   #   vision_d  = 帧驱动 plan 循环（无 1000Hz 定时），不复用旧轨迹，start_at_now 前向窗口 + 滞后前推 + k=1 外推 1 步（dt=0.01s 即 +20ms）
   #   awakening = 原版 1000Hz solver，居中窗口 + is_same 轨迹复用 + time_in_traj 线性插值
@@ -218,7 +242,7 @@ very_aimer:
   # 实测云台响应滞后补偿 (ms)，仅 mpc_mode: vision_d 生效；自动扣除 2*dt 前视（参考 vision-d 的 planner_gimbal_response_delay_ms）
   gimbal_response_delay_ms: 0.0
   base_yaw_offset: 0.3
-  base_pitch_offset: -2.3
+  base_pitch_offset: 3
   # base_yaw_offset: -0.0
   # base_pitch_offset: -0.0
   sample_total_time: 1.0
@@ -226,13 +250,38 @@ very_aimer:
   # 与 srm_auto_aim Planner 对齐：HORIZON=100, DT=0.01, 输出 index=50
   sample_horizon: 200
 
+  # ---- MPC 专属参数（仅 type: mpc 生效；type: limit 时全部不读）----
+  # TinyMPC 的 ADMM 迭代预算。它不是硬约束，只是"算到多少步就停"；
+  # 设小了会把未收敛点当解交出去（status=11，x≈x0、u≈0），表现为命令原地不动。
+  mpc_max_iter: 60
+  # 下发取第几个节点（不写 = sample_horizon/2）。dt = sample_total_time/horizon = 5 ms，
+  # 6 => 30 ms 提前量；写 100 才是 vision-d 的"半时域"500 ms。
+  mpc_out_index: 6
+  # MPC 单独的加速度授权（<=0 = 沿用 max_yaw_acc / max_pitch_acc）。
+  # 与 limit 用的 max_*_acc 分开：授权过紧 MPC 会一直贴限幅，a 呈方波、手感发涩。
+  mpc_max_yaw_acc: 120
+  mpc_max_pitch_acc: 60
+
   fire_delay_min: 0.01
   fire_delay_max: 0.05
   
+  # 视觉端实际云台到位门控（只卡 yaw）。false = 完全跳过，恢复改动前的开火行为。
+  fire_gate_enable: false
+  # 进入窗口 |gimbal_yaw - target_yaw| < enter；退出窗口 > exit（迟滞）；连续保持 hold_ms 才放行。
+  # 比较的是 target_traj 的 t=0（弹丸到达时刻），不是下发的提前量 target_yaw。
+  fire_gate_yaw_enter_deg: 0.5
+  fire_gate_yaw_exit_deg: 0.8
+  fire_gate_hold_ms: 10
+
   # 武科原版 Planner 参数
-  max_yaw_acc: 40
+  max_yaw_acc: 80
   max_pitch_acc: 50
-  
+
+  # 下发角速率保护（deg/s）：<=0 = 关闭（原行为）。
+  # 换板/重捕会让 this_id 变化 -> 重建帧 eval_time 归零 -> cmd 直接等于新瞄点，
+  # 加速度限幅管不住这一下，曲线上就是单帧尖峰。打开后摊成 2~6 帧斜坡。
+  # 150 fps 下 120°/s ≈ 0.8°/帧；跟踪快速目标时别低于 90。
+  cmd_rate_limit_dps: 120
 
   # srm_auto_aim Planner: 快速靶 0.030 / 慢速靶 0.015
   prediction_delay: 0.00
@@ -316,7 +365,7 @@ rune_aimer:
 camera: 
   type: hik
   hik_camera:
-    target_sn: DA1830801
+    target_sn: 00D27551308
     adc_bit_depth_enable: false
     adc_bit_depth: Bits_8
     pixel_format: BayerRG8 #RGB8Packed
@@ -365,34 +414,34 @@ camera:
     #   data: [2413.22632,    0.     ,  717.5196 ,    0.     ,
     #             0.     , 2408.83228,  537.43444,    0.     ,
     #             0.     ,    0.     ,    1.     ,    0.     ]
-    #6mm
-
+    #6mm（2026-12-13 重标：24 视角，重投影 RMS 0.110 px）
+    # 旧 6mm：fx=1821.45 fy=1820.93 cx=736.62 cy=534.96
     image_width: 1440
     image_height: 1080
     camera_name: narrow_stereo
     camera_matrix:
       rows: 3
       cols: 3
-      data: [1821.4481978384658, 0.0, 736.6216681635449,
-             0.0, 1820.9277593459756, 534.956060803036,
+      data: [1806.549169641401, 0.0, 708.6293629988625,
+             0.0, 1805.558748779791, 566.1545320903606,
              0.0, 0.0, 1.0]
     distortion_model: plumb_bob
     distortion_coefficients:
       rows: 1
       cols: 5
-      data: [-0.06840692473700945, 0.13119219768370766,
-             -0.0010804481976403753, -0.0006167391471516121, 0.0]
+      data: [-0.0668159028984402, 0.12617820075331665,
+             -0.0001945836157706176, -0.000502485316364942, 0.0]
     rectification_matrix:
       rows: 3
       cols: 3
       data: [1., 0., 0.,
-            0., 1., 0.,
-            0., 0., 1.]
+             0., 1., 0.,
+             0., 0., 1.]
     projection_matrix:
       rows: 3
       cols: 4
-      data: [1821.4481978384658, 0.0, 736.6216681635449, 0.0,
-             0.0, 1820.9277593459756, 534.956060803036, 0.0,
+      data: [1806.549169641401, 0.0, 708.6293629988625, 0.0,
+             0.0, 1805.558748779791, 566.1545320903606, 0.0,
              0.0, 0.0, 1.0, 0.0]
     #12mm
     # image_width: 1440
