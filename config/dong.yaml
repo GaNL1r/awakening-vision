@@ -296,6 +296,50 @@ very_aimer:
     gravity: 9.8
     resistance: 0.001
 
+# HeavyAimer：面向大转动惯量云台的车体中轴瞄准 + fire_flag 定时控制。
+# enable=false 时完全沿用上面的 very_aimer 行为；改为 true 后运行时切到 1000 Hz HeavyAimer。
+heavy_aimer:
+  enable: true
+  # single_or_center：静止时锁定最佳正对装甲板，旋转时切到车体中轴；
+  # center_only：除 BASE 外始终瞄准车体中轴。
+  strategy: single_or_center
+  # 4 板车的中心高度策略：auto / mean / pair。
+  # auto 在高低板差较大时锁 pair 0/2，避免换板时 pitch 跳变。
+  center_z_mode: auto
+  # <= 0 时自动取 0.5 * shooting_range_h。
+  high_low_z_thresh: -1.0
+  base_yaw_offset: 0.3
+  base_pitch_offset: 3
+  # 视觉预测到发弹时刻的额外延迟；center_fire_delay 用于对齐中心穿越窗口。
+  prediction_delay: 0.0
+  center_fire_delay: 0.03
+  fire_delay_spread: 0.0
+  max_armor_angle_deg: 35.0
+  shooting_range_h: 0.12
+  shooting_range_w_small: 0.12
+  shooting_range_w_large: 0.24
+  min_enable_yaw_deg: 0.25
+  min_enable_pitch_deg: 0.25
+  # 实际云台 yaw 必须先稳定在平滑中心轴目标附近；进入/退出使用迟滞。
+  fire_gate_enable: true
+  fire_gate_yaw_enter_deg: 1.0
+  fire_gate_yaw_exit_deg: 1.5
+  fire_gate_hold_ms: 15.0
+  # 重云台命令整形：一阶低通、死区、角速率限幅；<= 0 分别关闭对应项。
+  cmd_lpf_tau_s: 0.02
+  cmd_deadband_deg: 0.0
+  cmd_rate_limit_dps: 90.0
+  # 超过该间隔或目标类别变化时清空滤波/门控状态。
+  reset_gap_s: 0.25
+  # 旋转判定迟滞与切换保持时间。
+  spin_enter_vyaw: 0.8
+  spin_exit_vyaw: 0.4
+  strategy_transfer_time_s: 0.15
+  # 静止单板锁定的换板回差，避免在相邻板边缘来回切。
+  single_lock_switch_margin_deg: 10.0
+  ballistic_trajectory:
+    gravity: 9.8
+    resistance: 0.001
 rune_detector:
   max_infer_num: 5
   backend: openvino

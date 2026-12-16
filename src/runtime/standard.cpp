@@ -47,6 +47,7 @@
 #include "param_deliver.h"
 #include "runtime/config.hpp"
 #include "runtime/frame_plan_loop.hpp"
+#include "tasks/auto_aim/armor_control/heavy_aimer.hpp"
 #include "tasks/auto_aim/armor_control/very_aimer.hpp"
 #include "tasks/auto_aim/armor_detect/armor_detector.hpp"
 #include "tasks/auto_aim/armor_track/armor_target.hpp"
@@ -310,6 +311,20 @@ int main(int argc, char** argv) {
     auto_aim::ArmorTracker armor_tracker(config["armor_tracker"]);
     auto_aim::AutoAimFsmController auto_aim_fsm_controller(config["auto_aim_fsm"]);
     auto_aim::VeryAimer very_aimer(config["very_aimer"]);
+    const bool use_heavy_aimer =
+        config["heavy_aimer"] && config["heavy_aimer"]["enable"].as<bool>(false);
+    std::unique_ptr<auto_aim::HeavyAimer> heavy_aimer;
+    if (use_heavy_aimer) {
+        heavy_aimer = std::make_unique<auto_aim::HeavyAimer>(config["heavy_aimer"]);
+        const auto heavy_cfg = config["heavy_aimer"];
+        AWAKENING_INFO(
+            "heavy_aimer active: strategy={} center_z_mode={} fire_gate_enable={} center_fire_delay={} s",
+            heavy_cfg["strategy"].as<std::string>("single_or_center"),
+            heavy_cfg["center_z_mode"].as<std::string>("auto"),
+            heavy_cfg["fire_gate_enable"].as<bool>(true),
+            heavy_cfg["center_fire_delay"].as<double>(0.03)
+        );
+    }
     auto_buff::RuneDetector rune_detector(config["rune_detector"]);
     auto_buff::RuneTracker rune_tracker(config["rune_tracker"]);
     auto_buff::RuneAimer rune_aimer(config["rune_aimer"]);
@@ -751,7 +766,7 @@ int main(int argc, char** argv) {
     std::mutex raw_armor_timing_mutex;
     RawArmorTimingObs raw_armor_timing_obs;
 
-    const bool vision_d_plan_loop = very_aimer.uses_vision_d_mpc();
+    const bool vision_d_plan_loop = !use_heavy_aimer && very_aimer.uses_vision_d_mpc();
     auto plan_signal = std::make_shared<runtime::FramePlanLoop::Signal>();
     std::mutex solver_mutex;
     std::function<void()> run_solver_step;
@@ -958,14 +973,24 @@ int main(int argc, char** argv) {
         const bool solver_gimbal_pose_ok = gimbal_pose_fresh(solver_tf_now);
         if (solver_gimbal_pose_ok && a_target.check()) {
             command_target_key = std::to_underlying(a_target.target_number);
-            very_aimer.set_operator_offset(operator_offset);
-            cmd = very_aimer.very_aim(
-                a_target,
-                bullet_speed,
-                auto_aim_fsm_controller.get_state(),
-                shoot_in_gimbal_odom,
-                gimbal_in_gimbal_odom
-            );
+            if (heavy_aimer) {
+                heavy_aimer->set_operator_offset(operator_offset);
+                cmd = heavy_aimer->aim(
+                    a_target,
+                    bullet_speed,
+                    shoot_in_gimbal_odom,
+                    gimbal_in_gimbal_odom
+                );
+            } else {
+                very_aimer.set_operator_offset(operator_offset);
+                cmd = very_aimer.very_aim(
+                    a_target,
+                    bullet_speed,
+                    auto_aim_fsm_controller.get_state(),
+                    shoot_in_gimbal_odom,
+                    gimbal_in_gimbal_odom
+                );
+            }
 
         } else if (solver_gimbal_pose_ok && r_target.check()) {
             command_target_key = 1000;
@@ -976,6 +1001,10 @@ int main(int argc, char** argv) {
             cmd.fire_advice = rune_aimer.tick_fire(r_target, cmd);
         }
 
+
+        if (!a_target.check() && heavy_aimer) {
+            heavy_aimer->reset();
+        }
 
         if (timing_logger) {
             static int timing_tick = 0;
@@ -1119,11 +1148,13 @@ int main(int argc, char** argv) {
                 sample.this_id = a_target.this_id;
                 sample.match_count = a_target.last_match_count;
                 sample.aim_id = cmd.select_id;
-                sample.aimer_type = [] (const YAML::Node& cfg) {
-                    return cfg["very_aimer"] && cfg["very_aimer"]["type"]
-                        ? cfg["very_aimer"]["type"].as<std::string>()
-                        : std::string("unknown");
-                }(config);
+                sample.aimer_type = use_heavy_aimer
+                    ? std::string("heavy")
+                    : [] (const YAML::Node& cfg) {
+                          return cfg["very_aimer"] && cfg["very_aimer"]["type"]
+                              ? cfg["very_aimer"]["type"].as<std::string>()
+                              : std::string("unknown");
+                      }(config);
                 {
                     // 只记录 this_id 变化时的直接原因，避免把同一目标的重复采样算成切换。
                     static int last_this_id = -1;
@@ -1152,7 +1183,7 @@ int main(int argc, char** argv) {
                     last_this_id = cur_this_id;
                     last_target_number = cur_target_number;
                 }
-                if (a_target.check()) {
+                if (a_target.check() && !heavy_aimer) {
                     const auto aim_debug = very_aimer.get_debug_info();
                     sample.this_id_same = aim_debug.this_id_same ? 1 : 0;
                     sample.fsm_same = aim_debug.fsm_same ? 1 : 0;
@@ -1385,11 +1416,19 @@ int main(int argc, char** argv) {
         );
     } else {
         s.add_rate_source<>("solver", 1000.0, [&]() { run_solver_step(); });
-        AWAKENING_INFO(
-            "solver loop: 1000 Hz rate source (type={}, mpc_mode={})",
-            config["very_aimer"]["type"].as<std::string>("unknown"),
-            auto_aim::VeryAimer::mpc_mode_name(very_aimer.mpc_mode())
-        );
+        if (use_heavy_aimer) {
+            AWAKENING_INFO(
+                "solver loop: 1000 Hz rate source (type=heavy, strategy={}, center_z_mode={})",
+                auto_aim::heavy_aim_strategy_name(heavy_aimer->strategy()),
+                auto_aim::center_axis_z_mode_name(heavy_aimer->center_z_mode())
+            );
+        } else {
+            AWAKENING_INFO(
+                "solver loop: 1000 Hz rate source (type={}, mpc_mode={})",
+                config["very_aimer"]["type"].as<std::string>("unknown"),
+                auto_aim::VeryAimer::mpc_mode_name(very_aimer.mpc_mode())
+            );
+        }
     }
     s.add_rate_source<>("logger", 1.0, [&]() {
         double avg_latency_ms = log_ctx.latency_ms_total / log_ctx.detect_count;
@@ -1443,8 +1482,10 @@ int main(int argc, char** argv) {
                     Clock::now(),
                     dbg->gimbal_cmd.get().appear ? dbg->gimbal_cmd.get().fly_time : 0.4
                 );
-                auto bullet_poss =
-                    bullet_pick_up.get_bullet_positions(img_now, very_aimer.get_yaw_pitch_offset());
+                const auto bullet_offset = heavy_aimer
+                    ? heavy_aimer->get_yaw_pitch_offset()
+                    : very_aimer.get_yaw_pitch_offset();
+                auto bullet_poss = bullet_pick_up.get_bullet_positions(img_now, bullet_offset);
                 auto odom_in_camera_cv =
                     tf->pose_a_in_b(SimpleFrame::ODOM, SimpleFrame::CAMERA_CV, img_now);
                 for (auto& pos: bullet_poss) {

@@ -170,6 +170,39 @@ very_aimer:
     gravity: 9.8
     resistance: 0.001
 
+# HeavyAimer：默认关闭，保持 sentry 现有 VeryAimer 行为不变。
+# 需要启用时只改 enable: true，并按其云台特性调下面参数。
+heavy_aimer:
+  enable: false
+  strategy: single_or_center
+  center_z_mode: auto
+  high_low_z_thresh: -1.0
+  base_yaw_offset: -0.8
+  base_pitch_offset: -4.0
+  prediction_delay: 0.0
+  center_fire_delay: 0.03
+  fire_delay_spread: 0.0
+  max_armor_angle_deg: 35.0
+  shooting_range_h: 0.12
+  shooting_range_w_small: 0.12
+  shooting_range_w_large: 0.24
+  min_enable_yaw_deg: 0.25
+  min_enable_pitch_deg: 0.25
+  fire_gate_enable: true
+  fire_gate_yaw_enter_deg: 1.0
+  fire_gate_yaw_exit_deg: 1.5
+  fire_gate_hold_ms: 15.0
+  cmd_lpf_tau_s: 0.02
+  cmd_deadband_deg: 0.0
+  cmd_rate_limit_dps: 90.0
+  reset_gap_s: 0.25
+  spin_enter_vyaw: 0.8
+  spin_exit_vyaw: 0.4
+  strategy_transfer_time_s: 0.15
+  single_lock_switch_margin_deg: 10.0
+  ballistic_trajectory:
+    gravity: 9.8
+    resistance: 0.001
 rune_detector:
   max_infer_num: 5
   backend: openvino
