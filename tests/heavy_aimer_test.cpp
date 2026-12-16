@@ -191,6 +191,15 @@ void test_center_geometry_with_translated_shoot() {
         std::abs(cmd.target_pitch - expected_pitch_deg) < 1e-7,
         "center pitch must target plate-independent z_ref"
     );
+
+    auto sentry_target = make_target(now, ArmorClass::SENTRY, center, 0.2, 0.0, 0.2, 0.2, 0.3);
+    const auto sentry_cmd = aimer.aim(sentry_target, 1000.0, shoot, gimbal);
+    require(
+        sentry_cmd.appear && sentry_cmd.is_valid()
+            && std::abs(sentry_cmd.target_yaw - expected_yaw_deg) < 1e-7
+            && std::abs(sentry_cmd.target_pitch - expected_pitch_deg) < 1e-7,
+        "ArmorClass::SENTRY must use 4-plate center_z_mode"
+    );
 }
 
 void test_spinning_center_has_no_plate_switch_jumps() {

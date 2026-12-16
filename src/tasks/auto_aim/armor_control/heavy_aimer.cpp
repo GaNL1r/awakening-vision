@@ -284,10 +284,6 @@ struct HeavyAimer::Impl {
         } else if (armor_class == ArmorClass::BASE) {
             radius = 0.0;
             z_ref = center.z();
-        } else if (armor_class == ArmorClass::SENTRY) {
-            // Balance/2-plate target: keep the single tracked plate height and radius.
-            radius = state.r1();
-            z_ref = center.z();
         } else if (armor_num_by_armor_class(armor_class) == 4) {
             const double h = state.h();
             const double threshold = params.high_low_z_thresh > 0.0 ? params.high_low_z_thresh
