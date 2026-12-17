@@ -108,8 +108,10 @@ void ArmorTarget::reset(
     p0.diagonal().setZero();
     p0.diagonal()[idx::CX] = p0.diagonal()[idx::CY] = p0.diagonal()[idx::CZ] = 1;
     p0.diagonal()[idx::VCX] = p0.diagonal()[idx::VCY] = p0.diagonal()[idx::VCZ] = 10;
-    p0.diagonal()[idx::C_ROT_Z] = p0.diagonal()[idx::C_ROT_Y] = p0.diagonal()[idx::C_ROT_X] = 1;
-    p0.diagonal()[idx::LOG_R1] = p0.diagonal()[idx::LOG_R2] = p0.diagonal()[idx::H] = 1;
+    p0.diagonal()[idx::C_ROT_Z] = 0.05;
+    p0.diagonal()[idx::C_ROT_Y] = p0.diagonal()[idx::C_ROT_X] = 0.01;
+    p0.diagonal()[idx::LOG_R1] = p0.diagonal()[idx::LOG_R2] = 0.05;
+    p0.diagonal()[idx::H] = 0.05;
     if (target_number == ArmorClass::OUTPOST) {
         p0.diagonal()[idx::OUTPOST01DZ] = p0.diagonal()[idx::OUTPOST02DZ] = 1;
     }
@@ -340,6 +342,18 @@ void ArmorTarget::predict_ekf(const TimePoint& timestamp) {
         throw std::runtime_error("ESEKF is not initialized");
     }
     auto dt = std::chrono::duration<double>(timestamp - target_state.timestamp).count();
+    if (!std::isfinite(dt) || dt < 0.0) {
+        utils::dt_once(
+            [dt]() {
+                AWAKENING_WARN(
+                    "armor_target: reject non-monotonic EKF predict dt={:.3f} ms; keep previous state",
+                    dt * 1000.0
+                );
+            },
+            std::chrono::seconds(1)
+        );
+        return;
+    }
     esekf->set_predict_func(Predict { .dt = dt, .armor_number = target_number, .voter = voter });
     esekf->set_update_Q([&]() { return process_noise(dt); });
     target_state.x = esekf->predict();
@@ -513,7 +527,24 @@ int ArmorTarget::update(
         const bool decimating = cfg.ekf_update_stride > 1;
         const bool apply = !decimating || (ekf_valid_frame_count % cfg.ekf_update_stride == 0);
         if (apply) {
-            target_state.x = esekf->update_multi(obs);
+            const auto previous_x = target_state.x;
+            const auto previous_P = esekf->covariance();
+            const auto updated_x = esekf->update_multi(obs);
+            const double updated_pos_norm = updated_x.segment<3>(idx::CX).norm();
+            const double updated_vel_norm = updated_x.segment<3>(idx::VCX).norm();
+            if (!updated_x.allFinite() || updated_pos_norm > 50.0 || updated_vel_norm > 10.0) {
+                AWAKENING_WARN(
+                    "armor_target: reject EKF update pos_norm={:.3f} vel_norm={:.3f}; restore previous state",
+                    updated_pos_norm,
+                    updated_vel_norm
+                );
+                target_state.x = previous_x;
+                esekf->set_state(previous_x);
+                esekf->set_covariance(previous_P);
+                last_ekf_applied = false;
+                return 0;
+            }
+            target_state.x = updated_x;
             target_state.timestamp = timestamp;
             last_update = timestamp;
             this_id = GLOBAL_ID++;

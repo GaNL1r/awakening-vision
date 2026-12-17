@@ -39,7 +39,7 @@ using UVLVecZ = Eigen::Matrix<double, UVLZ_N, 1>;
 using YPDVecZ = Eigen::Matrix<double, YPDZ_N, 1>;
 constexpr int DIFFZ_N = 1;
 using DiffVecZ = Eigen::Matrix<double, DIFFZ_N, 1>;
-constexpr bool USE_WROT = true;
+constexpr bool USE_WROT = false;
 template<typename T>
 inline T normalize_angle(T a) {
     const T two_pi = T(2.0 * M_PI);
@@ -494,7 +494,7 @@ struct State {
     inline Vec3 rpy() const noexcept {
         return utils::matrix2rpy<double>(
             utils::so3_exp(Vec3(x[idx::C_ROT_X], x[idx::C_ROT_Y], x[idx::C_ROT_Z])),
-            utils::RPYOrder::XYZ
+            utils::RPYOrder::ZYX
         );
     }
     inline double yaw() const noexcept {

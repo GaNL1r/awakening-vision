@@ -823,7 +823,7 @@ struct ArmorDetector::Impl {
             }
             armor.tidy();
         }
-        return { {}, std::move(result) };
+        return { std::vector<Light> {}, std::move(result) };
     }
 
     std::tuple<std::vector<Light>, std::vector<Armor>> detect(

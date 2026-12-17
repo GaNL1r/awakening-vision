@@ -92,8 +92,8 @@ using CameraIO = IOPair<CameraTag, ImageFrame>;
 using SerialIO = IOPair<SerialTag, std::vector<uint8_t>>;
 using CommonFrameIo = IOPair<FrameTag, CommonFrame>;
 struct Detection {
-    std::optional<std::vector<auto_aim::Armors>> armors;
-    std::optional<std::vector<auto_buff::RuneDetection>> rune;
+    std::optional<auto_aim::Armors> armors;
+    std::optional<auto_buff::RuneDetection> rune;
     std::optional<TimePoint> detect_start;
 };
 using DetIo = IOPair<DetectTag, Detection>;
@@ -502,9 +502,7 @@ int main(int argc, char** argv) {
                 }
                 armors.skipped = !got;
             }
-            armors_queue.enqueue(armors);
-            auto batch_armors = armors_queue.dequeue_batch(); // 根据id有序输出
-            r.armors = batch_armors;
+            r.armors = std::move(armors);
         } else {
             static std::unique_ptr<std::counting_semaphore<>> detector_sem;
             if (!detector_sem) {
@@ -542,9 +540,7 @@ int main(int argc, char** argv) {
             rune_detection.frame_id = frame.frame_id;
             rune_detection.id = frame.id;
             rune_detection.timestamp = frame.img_frame.timestamp;
-            rune_detections_queue.enqueue(rune_detection);
-            auto batch_runes = rune_detections_queue.dequeue_batch();
-            r.rune = batch_runes;
+            r.rune = std::move(rune_detection);
         }
 
         if (dbg && is_web_running()) {
@@ -564,100 +560,137 @@ int main(int argc, char** argv) {
         bool updated = false;
         {
             static std::mutex mutex;
+            static TimePoint last_tracked_armor_ts {};
+            static TimePoint last_tracked_rune_ts {};
             std::lock_guard<std::mutex> lock(mutex);
-        if (io.armors) {
-            for (const auto& armors_raw: io.armors.value()) {
-                if (armors_raw.skipped) {
-                    continue;
-                }
-                auto armors = armors_raw;
-                auto is_ally = [&](const auto& obj) {
-                    return (enemy_color == EnemyColor::BLUE
-                            && obj.color == auto_aim::ArmorColor::RED)
-                        || (enemy_color == EnemyColor::RED
-                            && obj.color == auto_aim::ArmorColor::BLUE);
-                };
-                armors.armors.erase(
-                    std::remove_if(armors.armors.begin(), armors.armors.end(), is_ally),
-                    armors.armors.end()
-                );
-                armors.lights.erase(
-                    std::remove_if(armors.lights.begin(), armors.lights.end(), is_ally),
-                    armors.lights.end()
-                );
-                auto camera_cv_in_odom = tf->pose_a_in_b(
-                    SentryFrame(armors.frame_id),
-                    SentryFrame::ODOM,
-                    armors.timestamp
-                ); //转到odom
-                armors.frame_id = std::to_underlying(SentryFrame::ODOM);
-                auto __armor_target =
-                    armor_tracker.track(armors, camera_info, camera_cv_in_odom, armors.frame_id);
-                auto_aim_fsm_controller.update(
-                    __armor_target.get_target_state().vyaw(),
-                    __armor_target.jumped,
-                    __armor_target.get_target_state().timestamp
-                );
-                armor_target.write(__armor_target);
-                updated = true;
-                if (io.detect_start) {
-                    auto latency_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                          Clock::now() - io.detect_start.value()
-                    )
-                                          .count();
-                    log_ctx.latency_ms_total += latency_ms;
-                }
-
-                log_ctx.found_count += armor_tracker.get_count();
-                armor_tracker.reset_count();
-                if (dbg) {
-                    dbg->armors.set(armors);
-#ifdef USE_ROS2
-                    rcl::pub_armor_marker(rcl_node, SentryFrame_to_str(armors.frame_id), armors);
-                    rcl::pub_armor_target_marker(
-                        rcl_node,
-                        SentryFrame_to_str(__armor_target.get_target_state().frame_id),
-                        __armor_target
+            if (io.armors) {
+                armors_queue.enqueue(std::move(*io.armors));
+                auto batch_armors = armors_queue.dequeue_batch();
+                for (const auto& armors_raw: batch_armors) {
+                    if (armors_raw.skipped) {
+                        continue;
+                    }
+                    if (armors_raw.timestamp < last_tracked_armor_ts) {
+                        utils::dt_once(
+                            [dt = armors_raw.timestamp - last_tracked_armor_ts]() {
+                                AWAKENING_WARN(
+                                    "armor_tracker: drop out-of-order frame (timestamp regression {:.3f} ms)",
+                                    std::chrono::duration<double, std::milli>(dt).count()
+                                );
+                            },
+                            std::chrono::seconds(1)
+                        );
+                        continue;
+                    }
+                    auto armors = armors_raw;
+                    last_tracked_armor_ts = armors.timestamp;
+                    auto is_ally = [&](const auto& obj) {
+                        return (enemy_color == EnemyColor::BLUE
+                                && obj.color == auto_aim::ArmorColor::RED)
+                            || (enemy_color == EnemyColor::RED
+                                && obj.color == auto_aim::ArmorColor::BLUE);
+                    };
+                    armors.armors.erase(
+                        std::remove_if(armors.armors.begin(), armors.armors.end(), is_ally),
+                        armors.armors.end()
                     );
+                    armors.lights.erase(
+                        std::remove_if(armors.lights.begin(), armors.lights.end(), is_ally),
+                        armors.lights.end()
+                    );
+                    auto camera_cv_in_odom = tf->pose_a_in_b(
+                        SentryFrame(armors.frame_id),
+                        SentryFrame::ODOM,
+                        armors.timestamp
+                    ); //转到odom
+                    armors.frame_id = std::to_underlying(SentryFrame::ODOM);
+                    auto __armor_target =
+                        armor_tracker
+                            .track(armors, camera_info, camera_cv_in_odom, armors.frame_id);
+                    auto_aim_fsm_controller.update(
+                        __armor_target.get_target_state().vyaw(),
+                        __armor_target.jumped,
+                        __armor_target.get_target_state().timestamp
+                    );
+                    armor_target.write(__armor_target);
+                    updated = true;
+                    if (io.detect_start) {
+                        auto latency_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                              Clock::now() - io.detect_start.value()
+                        )
+                                              .count();
+                        log_ctx.latency_ms_total += latency_ms;
+                    }
+
+                    log_ctx.found_count += armor_tracker.get_count();
+                    armor_tracker.reset_count();
+                    if (dbg) {
+                        dbg->armors.set(armors);
+#ifdef USE_ROS2
+                        rcl::pub_armor_marker(
+                            rcl_node,
+                            SentryFrame_to_str(armors.frame_id),
+                            armors
+                        );
+                        rcl::pub_armor_target_marker(
+                            rcl_node,
+                            SentryFrame_to_str(__armor_target.get_target_state().frame_id),
+                            __armor_target
+                        );
 #endif
-                }
+                    }
 
-                log_ctx.track_count++;
+                    log_ctx.track_count++;
+                }
+            } else if (io.rune) {
+                rune_detections_queue.enqueue(std::move(*io.rune));
+                auto batch_runes = rune_detections_queue.dequeue_batch();
+                for (const auto& rune_raw: batch_runes) {
+                    if (rune_raw.skipped) {
+                        continue;
+                    }
+                    if (rune_raw.timestamp < last_tracked_rune_ts) {
+                        utils::dt_once(
+                            [dt = rune_raw.timestamp - last_tracked_rune_ts]() {
+                                AWAKENING_WARN(
+                                    "rune_tracker: drop out-of-order frame (timestamp regression {:.3f} ms)",
+                                    std::chrono::duration<double, std::milli>(dt).count()
+                                );
+                            },
+                            std::chrono::seconds(1)
+                        );
+                        continue;
+                    }
+                    last_tracked_rune_ts = rune_raw.timestamp;
+                    auto rune = rune_raw;
+                    auto camera_cv_in_odom = tf->pose_a_in_b(
+                        SentryFrame(rune.frame_id),
+                        SentryFrame::ODOM,
+                        rune.timestamp
+                    ); //转到odom
+                    rune.frame_id = std::to_underlying(SentryFrame::ODOM);
+
+                    auto __rune_target =
+                        rune_tracker.track(rune, camera_info, camera_cv_in_odom, rune.frame_id);
+
+                    rune_target.write(__rune_target);
+                    updated = true;
+                    if (io.detect_start) {
+                        auto latency_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                              Clock::now() - io.detect_start.value()
+                        )
+                                              .count();
+                        log_ctx.latency_ms_total += latency_ms;
+                    }
+                    log_ctx.found_count += rune_tracker.get_count();
+                    rune_tracker.reset_count();
+
+                    if (dbg) {
+                        dbg->rune.set(rune);
+                    }
+                    log_ctx.track_count++;
+                }
             }
-        } else if (io.rune) {
-            for (const auto& rune_raw: io.rune.value()) {
-                if (rune_raw.skipped) {
-                    continue;
-                }
-                auto rune = rune_raw;
-                auto camera_cv_in_odom = tf->pose_a_in_b(
-                    SentryFrame(rune.frame_id),
-                    SentryFrame::ODOM,
-                    rune.timestamp
-                ); //转到odom
-                rune.frame_id = std::to_underlying(SentryFrame::ODOM);
-
-                auto __rune_target =
-                    rune_tracker.track(rune, camera_info, camera_cv_in_odom, rune.frame_id);
-
-                rune_target.write(__rune_target);
-                updated = true;
-                if (io.detect_start) {
-                    auto latency_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                          Clock::now() - io.detect_start.value()
-                    )
-                                          .count();
-                    log_ctx.latency_ms_total += latency_ms;
-                }
-                log_ctx.found_count += rune_tracker.get_count();
-                rune_tracker.reset_count();
-
-                if (dbg) {
-                    dbg->rune.set(rune);
-                }
-                log_ctx.track_count++;
-            }
-        }
         }
         if (vision_d_plan_loop && updated) {
             plan_signal->notify();

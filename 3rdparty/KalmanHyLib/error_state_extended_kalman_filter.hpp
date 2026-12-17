@@ -49,6 +49,14 @@ public:
         delta_x.setZero();
     }
 
+    void set_covariance(const MatrixXX& covariance) noexcept {
+        P_delta = covariance;
+    }
+
+    const MatrixXX& covariance() const noexcept {
+        return P_delta;
+    }
+
     void set_update_Q(const UpdateQFunc& u_q) {
         update_Q = u_q;
     }
@@ -188,7 +196,7 @@ public:
             const MatrixXZ PHt = P_iter * H.transpose();
             K = ldlt.solve(PHt.transpose()).transpose();
 
-            delta_iter.noalias() += K * residual;
+            delta_iter = (K * (residual + H * delta_iter)).eval();
         }
 
         if (inject_state)
@@ -404,7 +412,7 @@ public:
             Eigen::MatrixXd PHt = P_iter * H.transpose();
             K = ldlt.solve(PHt.transpose()).transpose();
 
-            delta_iter.noalias() += K * residual;
+            delta_iter = (K * (residual + H * delta_iter)).eval();
         }
 
         if (inject_state)
