@@ -1,9 +1,9 @@
 #include "armor_detector.hpp"
 #include "armor_infer.hpp"
-#include "yolo_detector.hpp"
 #include "tasks/auto_aim/type.hpp"
 #include "tasks/base/web.hpp"
 #include "utils/logger.hpp"
+#include "yolo_detector.hpp"
 #include <algorithm>
 #include <cstddef>
 #include <cstdlib>
@@ -605,7 +605,11 @@ struct ArmorDetector::Impl {
         const std::optional<cv::Rect>& detect_light
     ) const {
         const auto& src_img = frame.img_frame.src_img;
-        const auto roi = src_img(net_focus);
+        // 聚焦 ROI 是图像子矩阵（行不连续）。OpenCV 的 resize 在非连续输入上配合
+        // 其 TBB 并行 worker 时，偶发在 imgproc 内读到无效内存而 SIGSEGV；先复制成
+        // 连续内存再送入网络预处理，网络输入尺寸小，复制开销可以接受。
+        const cv::Mat roi_view = src_img(net_focus);
+        const cv::Mat roi = roi_view.isContinuous() ? roi_view : roi_view.clone();
         utils::NetDetectorBase::OutPut net_output;
         std::vector<Light> lights;
         std::vector<Armor> result;
@@ -743,10 +747,8 @@ struct ArmorDetector::Impl {
         }
         return { std::move(lights), std::move(result) };
     }
-    std::tuple<std::vector<Light>, std::vector<Armor>> detect_yolo(
-        const CommonFrame& frame,
-        const cv::Rect& net_focus
-    ) const {
+    std::tuple<std::vector<Light>, std::vector<Armor>>
+    detect_yolo(const CommonFrame& frame, const cv::Rect& net_focus) const {
         const auto& src_img = frame.img_frame.src_img;
         cv::Mat bgr_img;
         switch (frame.img_frame.format) {

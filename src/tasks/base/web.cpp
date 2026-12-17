@@ -6,11 +6,22 @@
 #include "utils/plotter.hpp"
 #include "utils/utils.hpp"
 #include <array>
+#include <atomic>
+#include <cmath>
+#include <cstring>
 #include <memory>
 #include <opencv2/calib3d.hpp>
 #include <opencv2/core/types.hpp>
 #include <opencv2/imgproc.hpp>
 namespace awakening {
+namespace {
+    // 共享内存帧头（与 web.py 的 FRAME_HEADER_SIZE 一致）：
+    //   [0..4)  uint32 写入序号 seq：写入中为奇数，写完为偶数
+    //   [4..8)  uint32 JPEG 字节数
+    //   [8..)   JPEG 数据
+    constexpr size_t kFrameHeaderSize = 8;
+    static_assert(std::atomic<uint32_t>::is_always_lock_free, "frame seq must be lock-free");
+} // namespace
 struct Web::Impl {
     void draw(cv::Mat& img, const VisionDebugCtx& ctx) const {
         draw_common(img, ctx);
@@ -183,6 +194,19 @@ struct Web::Impl {
             );
         }
     }
+    // 调试绘制前检查目标状态是否在物理范围内。EKF 发散时（位置/速度达到 1e7 量级）
+    // 直接把结果交给 OpenCV 画线会在 imgproc 里段错误（general protection fault），
+    // 进程崩溃后 guard 会反复重启，网页随之卡死。发散状态下跳过目标叠加绘制即可。
+    static bool target_state_sane(const auto_aim::armor_point_motion_model::State& s) noexcept {
+        if (!s.x.allFinite())
+            return false;
+        const double pos_norm = s.pos().norm();
+        const double vel_norm = s.vel().norm();
+        const double r1 = s.r1();
+        const double r2 = s.r2();
+        return pos_norm > 0.05 && pos_norm < 50.0 && vel_norm < 50.0 && std::isfinite(r1)
+            && std::isfinite(r2) && r1 < 5.0 && r2 < 5.0;
+    }
     void draw_auto_aim(cv::Mat& img, const VisionDebugCtx& ctx) const {
         if (img.empty()) {
             return;
@@ -193,7 +217,7 @@ struct Web::Impl {
         auto cmd = ctx.gimbal_cmd.get();
         auto fsm = ctx.auto_aim_fsm_state.get();
         armors.draw(img);
-        if (armor_target.check()) {
+        if (armor_target.check() && target_state_sane(armor_target.get_target_state())) {
             auto target_state = armor_target.get_target_state();
             target_state.predict(ctx.img_frame.get().timestamp, armor_target.target_number);
             auto armors_pose_in_odom = target_state.get_armors_pose(armor_target.target_number);
@@ -307,7 +331,10 @@ struct Web::Impl {
                     2
                 );
             }
-            if (cmd.aim_point.pose.translation().z() > 0.1) {
+            const auto aim_translation = cmd.aim_point.pose.translation();
+            if (aim_translation.allFinite() && aim_translation.z() > 0.1 && std::isfinite(cmd.v_yaw)
+                && std::isfinite(cmd.v_pitch))
+            {
                 auto aim_point_img_points = utils::reprojection(
                     camera_info.camera_matrix,
                     camera_info.distortion_coefficients,
@@ -650,6 +677,8 @@ struct Web::Impl {
 #endif
         constexpr size_t shm_max_size = 2 * 1024 * 1024;
         struct writer {
+            // 帧头布局见文件开头的 kFrameHeaderSize 注释。
+            // 读端（web.py）用前后两次序号判断这一帧是否被覆盖，避免把撕裂的 JPEG 推给浏览器。
             writer(const char* name, mode_t mode = 0666) {
                 fd_ = shm_open(name, O_CREAT | O_RDWR, mode);
                 if (fd_ == -1) {
@@ -689,12 +718,16 @@ struct Web::Impl {
                 std::vector<uchar> buf;
                 cv::imencode(".jpg", img, buf, jpeg_params);
 
-                if (buf.size() + 4 > shm_max_size)
+                if (buf.size() + kFrameHeaderSize > shm_max_size)
                     return;
 
+                auto* seq = static_cast<std::atomic<uint32_t>*>(ptr_);
+                const uint32_t s = seq->load(std::memory_order_relaxed);
+                seq->store(s + 1, std::memory_order_relaxed);
                 uint32_t size = static_cast<uint32_t>(buf.size());
-                std::memcpy(ptr_, &size, 4);
-                std::memcpy(static_cast<char*>(ptr_) + 4, buf.data(), size);
+                std::memcpy(static_cast<char*>(ptr_) + 4, &size, 4);
+                std::memcpy(static_cast<char*>(ptr_) + kFrameHeaderSize, buf.data(), size);
+                seq->store(s + 2, std::memory_order_release);
             }
             int fd_ { -1 };
             void* ptr_ { nullptr };

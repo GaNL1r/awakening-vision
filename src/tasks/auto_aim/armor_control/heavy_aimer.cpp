@@ -923,8 +923,10 @@ struct HeavyAimer::Impl {
             return cmd;
         }
 
-        const auto [commanded_yaw, commanded_pitch] =
+        const auto commanded =
             condition_command(solution.control.yaw_rad, solution.control.pitch_rad, dt_s);
+        const double commanded_yaw = commanded.first;
+        const double commanded_pitch = commanded.second;
         const Vec3 gimbal_rpy =
             utils::matrix2rpy<double>(gimbal_in_gimbal_odom.linear(), utils::RPYOrder::ZYX);
         const double actual_gimbal_yaw = angles::normalize_angle(gimbal_rpy[2]);

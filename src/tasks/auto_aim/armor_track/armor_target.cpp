@@ -455,8 +455,8 @@ int ArmorTarget::update(
                     r.setZero();
                     auto r_sigma = cfg.r_sigma_armor_lights_depth_diff;
                     // / std::abs(z[0] / getArmorWH(target_number).first); //实际触发到这里的情况深度差都不大，这么映射太猛了
+                    // DIFFZ_N 当前为 1，观测只有左右深度差一维，R 只能写 (0,0)。
                     r(0, 0) = r_sigma * r_sigma / 2.0;
-                    r(1, 1) = r_sigma * r_sigma / 2.0;
                     return r;
                 },
                 [](const DiffVecZ& z_pred, const DiffVecZ& z) {
@@ -811,6 +811,15 @@ std::vector<std::tuple<int, bool, Light>> ArmorTarget::match_light(
         return cv::Rect(0, 0, image_size.width, image_size.height);
     }
 
+    // 跟踪状态发散（位置/速度非有限或量级异常）时，投影出的聚焦框会被裁剪成
+    // 贴边的小 ROI，后续 cv::resize 的 SIMD 路径可能越界读；此时退化为全图。
+    const auto& state = get_target_state();
+    if (!state.x.allFinite() || !std::isfinite(state.vel().norm()) || state.pos().norm() <= 0.0
+        || state.pos().norm() > 50.0 || state.vel().norm() > 50.0)
+    {
+        return cv::Rect(0, 0, image_size.width, image_size.height);
+    }
+
     cv::Rect rect = expanded(timestamp, camera_cv_in_odom, camera_info, image_size);
     constexpr double expand_ratio = 1.4;
     constexpr double expand_ratio_base = 3.0;
@@ -864,6 +873,11 @@ std::vector<std::tuple<int, bool, Light>> ArmorTarget::match_light(
     int square_cy = ratio_rect.y + ratio_rect.height / 2;
     cv::Rect square(square_cx - side / 2, square_cy - side / 2, side, side);
     square &= img_rect;
+
+    // 过小的聚焦框没有检测价值，而且会让 resize 放大时读越界；退化为全图。
+    if (square.width < 64 || square.height < 64) {
+        return img_rect;
+    }
 
     return square;
 }

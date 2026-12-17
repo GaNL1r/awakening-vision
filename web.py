@@ -106,28 +106,49 @@ def init_shared_memory(verbose: bool = True) -> bool:
         return False
 
 
+# 共享内存布局（与 src/tasks/base/web.cpp 的 write_shm 一致）：
+#   [0..4)  uint32 写入序号 seq：写入中为奇数，写完为偶数
+#   [4..8)  uint32 JPEG 字节数
+#   [8..)   JPEG 数据
+FRAME_HEADER_SIZE = 8
+
+
 def read_jpeg_from_shared_memory():
     if not (use_shared_memory and mapfile):
         return None
 
     try:
-        mapfile.seek(0)
-        size_bytes = mapfile.read(4)
-        if len(size_bytes) != 4:
-            return None
+        # 写端以 45Hz 覆盖同一块内存，读端必须确认读取前后序号不变，
+        # 否则这一帧可能是被覆盖了一半的撕裂数据，浏览器解码失败后视频流会停住。
+        for _ in range(4):
+            mapfile.seek(0)
+            seq1_bytes = mapfile.read(4)
+            if len(seq1_bytes) != 4:
+                return None
+            seq1 = struct.unpack("<I", seq1_bytes)[0]
 
-        jpg_size = struct.unpack("<I", size_bytes)[0]
-        if not (0 < jpg_size <= shared_size - 4):
-            return None
+            size_bytes = mapfile.read(4)
+            if len(size_bytes) != 4:
+                return None
 
-        data = mapfile.read(jpg_size)
-        if len(data) != jpg_size:
-            return None
+            jpg_size = struct.unpack("<I", size_bytes)[0]
+            if not (0 < jpg_size <= shared_size - FRAME_HEADER_SIZE):
+                return None
 
-        if not data.startswith(b"\xff\xd8"):
-            return None
+            data = mapfile.read(jpg_size)
+            if len(data) != jpg_size:
+                return None
 
-        return data
+            mapfile.seek(0)
+            seq2 = struct.unpack("<I", mapfile.read(4))[0]
+
+            if (seq1 & 1) or seq1 != seq2:
+                continue
+            if not (data.startswith(b"\xff\xd8") and data.endswith(b"\xff\xd9")):
+                continue
+            return data
+
+        return None
 
     except Exception:
         return None
