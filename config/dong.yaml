@@ -4,7 +4,7 @@ bullet_speed: 11.5
 
 serial:
   enable: true
-  device_name: /dev/serial/by-id/usb-YueLuEmbedded_Vision_Comm_port_206C327E4232-if00
+  device_name: /dev/serial/by-id/usb-YueLuEmbedded_Vision_Comm_port_2066328A4232-if00
   baud_rate: 115200
   char_size: 8
   read_buf_size: 4096
@@ -58,7 +58,7 @@ a_send_gain:
   pitch: 1
 
 record:
- enable: true
+ enable: false
 
 debug_timing:
   enable: true
@@ -407,7 +407,7 @@ rune_aimer:
 camera: 
   type: hik
   hik_camera:
-    target_sn: 00D27551308
+    target_sn: DA1465128
     adc_bit_depth_enable: false
     adc_bit_depth: Bits_8
     pixel_format: BayerRG8 #RGB8Packed
