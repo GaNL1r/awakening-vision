@@ -206,22 +206,6 @@ struct NetDetectorOpenVINO::Impl {
         }
         return outputs;
     }
-    std::vector<ov::Tensor> infer(const ov::Tensor& input_tensor) noexcept {
-        auto infer_request = compiled_model_->create_infer_request();
-
-        infer(input_tensor, infer_request);
-        return output_tensors(infer_request);
-    }
-    std::vector<ov::Tensor> infer_buffer(const ov::Tensor& input_tensor) noexcept {
-        auto r = infer_request_buffer_.acquire();
-        if (!r) {
-            return infer(input_tensor);
-        }
-        auto& infer_request = *r;
-
-        infer(input_tensor, infer_request);
-        return output_tensors(infer_request);
-    }
     static cv::Mat tensor_to_mat(const ov::Tensor& tensor) {
         const auto& shape = tensor.get_shape();
         auto ptr = tensor.data<float>();
@@ -236,6 +220,27 @@ struct NetDetectorOpenVINO::Impl {
             return cv::Mat(shape[1] * shape[2], shape[3], CV_32F, (void*)ptr).clone();
         }
         return {};
+    }
+    static std::vector<cv::Mat> tensors_to_mats(const std::vector<ov::Tensor>& tensors) {
+        std::vector<cv::Mat> mats;
+        mats.reserve(tensors.size());
+        for (const auto& tensor: tensors) {
+            mats.push_back(tensor_to_mat(tensor));
+        }
+        return mats;
+    }
+    std::vector<cv::Mat> infer_buffer(const ov::Tensor& input_tensor) noexcept {
+        auto r = infer_request_buffer_.acquire();
+        if (!r) {
+            auto infer_request = compiled_model_->create_infer_request();
+            infer(input_tensor, infer_request);
+            return tensors_to_mats(output_tensors(infer_request));
+        }
+
+        auto& infer_request = *r;
+        infer(input_tensor, infer_request);
+        // 必须在 Handle 释放前深拷贝输出；否则下一次 acquire 会覆盖 InferRequest 的 tensor 内存。
+        return tensors_to_mats(output_tensors(infer_request));
     }
     OutPut detect(const cv::Mat& img, PixelFormat format) noexcept {
         if (resetting_ || img.empty()) {
@@ -256,12 +261,7 @@ struct NetDetectorOpenVINO::Impl {
             output.resized_img.data
         );
 
-        const auto output_tensors = infer_buffer(input_tensor);
-        output.outputs.reserve(output_tensors.size());
-        for (const auto& tensor: output_tensors) {
-            output.outputs.push_back(tensor_to_mat(tensor));
-        }
-
+        output.outputs = infer_buffer(input_tensor);
         return output;
     }
     std::atomic<bool> resetting_;

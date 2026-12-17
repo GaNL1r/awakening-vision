@@ -111,7 +111,8 @@ auto_exposure:
   control_interval_ms: 300
 
 armor_detector:
-  max_infer_num: 5
+  # 单流推理降低 OpenCV/TBB 并发压力，保证检测稳定性。
+  max_infer_num: 1
   # 当前使用 OpenVINO 后端；YOLOv8 关键点路径保留在 yolo_detector 下，便于回退对比。
   # yolo: 使用 同济迁移的 YOLOv8 关键点模型；openvino: 原 TUP/OpenVINO 路径。
   backend: openvino
@@ -339,7 +340,8 @@ heavy_aimer:
     gravity: 9.8
     resistance: 0.001
 rune_detector:
-  max_infer_num: 5
+  # 单流推理降低 OpenCV/TBB 并发压力，保证检测稳定性。
+  max_infer_num: 1
   backend: openvino
   net_detector:
     openvino:

@@ -504,6 +504,7 @@ struct ArmorDetector::Impl {
         const cv::Mat& src,
         PixelFormat format,
         cv::Rect bbox,
+        double bin_threshold,
         const std::optional<cv::Mat>& _gray = std::nullopt
     ) const noexcept {
         const auto detect_roi = src(bbox);
@@ -518,7 +519,7 @@ struct ArmorDetector::Impl {
         cv::threshold(
             gray,
             bin,
-            params_.cv_params.light_params.bin_threshold,
+            bin_threshold,
             255,
             cv::THRESH_BINARY
         );
@@ -645,6 +646,7 @@ struct ArmorDetector::Impl {
         if (detect_light) {
             cv::Mat gray;
             cv::cvtColor(frame.img_frame.src_img(*detect_light), gray, cv::COLOR_BGR2GRAY);
+            double bin_threshold = params_.cv_params.light_params.bin_threshold;
             if (params_.cv_params.light_params.net_ref_threshold_tol > 0) {
                 std::vector<std::pair<cv::Point2f, cv::Point2f>> net_lights;
                 auto trans_local = [&](const cv::Point2f& pt) {
@@ -671,15 +673,15 @@ struct ArmorDetector::Impl {
                         }
                     }
                 }
-                auto threshold = cal_light_threshold(gray, net_lights);
-                params_.cv_params.light_params.bin_threshold =
-                    threshold - params_.cv_params.light_params.net_ref_threshold_tol;
+                const auto threshold = cal_light_threshold(gray, net_lights);
+                bin_threshold = threshold - params_.cv_params.light_params.net_ref_threshold_tol;
             }
 
             lights = detect_lights(
                 frame.img_frame.src_img,
                 frame.img_frame.format,
                 *detect_light,
+                bin_threshold,
                 std::make_optional<cv::Mat>(gray)
             );
             for (auto& light: lights) {
@@ -706,7 +708,13 @@ struct ArmorDetector::Impl {
         std::vector<Light> lights;
         std::vector<Armor> result;
 
-        lights = detect_lights(frame.img_frame.src_img, frame.img_frame.format, bbox);
+        const double bin_threshold = params_.cv_params.light_params.bin_threshold;
+        lights = detect_lights(
+            frame.img_frame.src_img,
+            frame.img_frame.format,
+            bbox,
+            bin_threshold
+        );
         for (auto& light: lights) {
             light.add_offset(bbox.tl());
         }

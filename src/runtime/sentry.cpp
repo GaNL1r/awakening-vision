@@ -14,6 +14,7 @@
 #include <chrono>
 #include <cstdint>
 #include <memory>
+#include <opencv2/core/utility.hpp>
 #include <optional>
 #include <string>
 #include <utility>
@@ -147,6 +148,9 @@ static constexpr auto RECORD_FOLDER_PATH_ARR = utils::concat(ROOT_DIR, "/record/
 static constexpr std::string_view RECORD_FOLDER_PATH(RECORD_FOLDER_PATH_ARR.data());
 
 int main(int argc, char** argv) {
+    // OpenCV 的 libtbb.so.2 worker 会与 Scheduler/OpenVINO 使用的 oneTBB 2021
+    //（libtbb.so.12）在同一进程中冲突并触发 SIGSEGV；禁用其内部线程池。
+    cv::setNumThreads(1);
     print_banner();
     auto& signal = utils::SignalGuard::instance();
     logger::init(spdlog::level::trace);
