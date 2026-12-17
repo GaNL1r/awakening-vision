@@ -283,6 +283,7 @@ struct RuneDetection {
     TimePoint timestamp;
     int id = -1;
     int frame_id = -1;
+    bool skipped = false;
 
     std::vector<RuneFanBladeWithR> fan_blades;
     std::vector<RuneR> rune_rs;

@@ -439,6 +439,7 @@ struct Armors {
     TimePoint timestamp;
     int id = -1;
     int frame_id = -1;
+    bool skipped = false;
     std::vector<Armor> armors;
     std::vector<Light> lights;
 

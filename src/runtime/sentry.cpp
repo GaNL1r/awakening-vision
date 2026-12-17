@@ -500,6 +500,7 @@ int main(int argc, char** argv) {
                     armors.lights = ls;
                     log_ctx.detect_count++;
                 }
+                armors.skipped = !got;
             }
             armors_queue.enqueue(armors);
             auto batch_armors = armors_queue.dequeue_batch(); // 根据id有序输出
@@ -536,6 +537,7 @@ int main(int argc, char** argv) {
                     rune_detection = rune_detector.detect(frame, net_focus, enemy_color);
                     log_ctx.detect_count++;
                 }
+                rune_detection.skipped = !got;
             }
             rune_detection.frame_id = frame.frame_id;
             rune_detection.id = frame.id;
@@ -565,6 +567,9 @@ int main(int argc, char** argv) {
             std::lock_guard<std::mutex> lock(mutex);
         if (io.armors) {
             for (const auto& armors_raw: io.armors.value()) {
+                if (armors_raw.skipped) {
+                    continue;
+                }
                 auto armors = armors_raw;
                 auto is_ally = [&](const auto& obj) {
                     return (enemy_color == EnemyColor::BLUE
@@ -620,7 +625,11 @@ int main(int argc, char** argv) {
                 log_ctx.track_count++;
             }
         } else if (io.rune) {
-            for (auto& rune: io.rune.value()) {
+            for (const auto& rune_raw: io.rune.value()) {
+                if (rune_raw.skipped) {
+                    continue;
+                }
+                auto rune = rune_raw;
                 auto camera_cv_in_odom = tf->pose_a_in_b(
                     SentryFrame(rune.frame_id),
                     SentryFrame::ODOM,
