@@ -336,6 +336,9 @@ int main(int argc, char** argv) {
     // 同济状态回传的消息 ID，必须与下位机 InitParam() 的注册一致（见 config/sentry.yaml）。
     const int telemetry_gimbal_id = config["serial"]["telemetry_gimbal_id"].as<int>(-1);
     const int telemetry_shoot_id = config["serial"]["telemetry_shoot_id"].as<int>(-1);
+    const double pitch_sign = config["serial"]["pitch_sign"].as<double>(-1.0);
+    // 固件姿态 pitch 到视觉右手系 ZYX pitch 的符号，默认保持旧行为。
+    const double telemetry_pitch_sign = config["serial"]["telemetry_pitch_sign"].as<double>(1.0);
 
     s.register_task<CameraIO, CommonFrameIo>("push_common_frame", [&](CameraIO::second_type&& f) {
         static int current_id = 0;
@@ -359,11 +362,19 @@ int main(int argc, char** argv) {
         ? std::chrono::microseconds(serial_send_to_image_microseconds)
         : std::chrono::microseconds(0);
     auto serial_rx_counter = std::make_shared<std::atomic<int>>(0);
+    if (serial) {
+        AWAKENING_INFO(
+            "serial pitch_sign = {} telemetry_pitch_sign = {} "
+            "(按实车固件方向在 config/sentry.yaml 调整)",
+            pitch_sign,
+            telemetry_pitch_sign
+        );
+    }
     if (direct_telemetry_tf) {
         // 直接在 SerialDriver 单 IO 线程入 TF：按单次 USB 读取批次取最新帧并打接收时刻，
         // 避免经由 Scheduler 并发 TBB 队列乱序与微秒级假间隔污染 TimePoseBuffer。
         serial->set_telemetry_callback(
-            [tf, serial_tf_offset, serial_rx_counter](
+            [tf, serial_tf_offset, serial_rx_counter, telemetry_pitch_sign](
                 const TongjiTelemetry& state,
                 std::chrono::system_clock::time_point rx_wall_time,
                 std::size_t batch_frames
@@ -376,7 +387,7 @@ int main(int argc, char** argv) {
                 gimbal_in_gimbal_odom.linear() = utils::rpy2matrix(
                     Vec3(
                         angles::from_degrees(state.roll),
-                        angles::from_degrees(state.pitch),
+                        angles::from_degrees(telemetry_pitch_sign * state.pitch),
                         angles::from_degrees(state.yaw)
                     ),
                     utils::RPYOrder::ZYX

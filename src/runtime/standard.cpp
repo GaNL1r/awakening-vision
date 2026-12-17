@@ -377,6 +377,9 @@ int main(int argc, char** argv) {
     // 哨兵（IMU 安装 .Pitch = 0）实机验证为 -1；IMU 倒装的车（如六轮步兵 .Pitch = 180）需要 +1。
     // 首次上车先小角度点动：云台往反方向走就说明这一项要取反（改 config/dong.yaml，无需重编译）。
     const double pitch_sign = config["serial"]["pitch_sign"].as<double>(-1.0);
+    // 固件姿态 pitch 到视觉右手系 ZYX pitch 的符号，仅在遥测接收边界使用。
+    // 默认 1.0 保持旧配置行为；pitch 上正下负的固件需配置为 -1。
+    const double telemetry_pitch_sign = config["serial"]["telemetry_pitch_sign"].as<double>(1.0);
     // 下位机线协议版本：18 = 老固件（id1 角 + id2 开火），38 = 新固件（追加 id3 v / id4 a）。
     // 默认 18，等价于改动前的行为；新车固件支持 v/a 后改成 38 即可，不用重编。
     const int protocol_version = config["serial"]["protocol"]
@@ -435,7 +438,12 @@ int main(int argc, char** argv) {
         : -1.0;
 
     if (serial) {
-        AWAKENING_INFO("serial pitch_sign = {} (按实车云台方向在 config/dong.yaml 调整)", pitch_sign);
+        AWAKENING_INFO(
+            "serial pitch_sign = {} telemetry_pitch_sign = {} "
+            "(按实车固件方向在 config/dong.yaml 调整)",
+            pitch_sign,
+            telemetry_pitch_sign
+        );
         AWAKENING_INFO(
             "serial protocol = {} B (18 = 老固件 id1/id2，38 = 追加 id3 v / id4 a)，"
             "a_send_gain yaw = {} pitch = {}",
@@ -576,7 +584,7 @@ int main(int argc, char** argv) {
         // 直接在 SerialDriver 单 IO 线程入 TF：按单次 USB 读取批次取最新帧并打接收时刻，
         // 避免经由 Scheduler 16 线程 TBB 队列乱序与微秒级假间隔污染 TimePoseBuffer。
         serial->set_telemetry_callback(
-            [tf, serial_tf_offset, serial_rx_counter](
+            [tf, serial_tf_offset, serial_rx_counter, telemetry_pitch_sign](
                 const TongjiTelemetry& state,
                 std::chrono::system_clock::time_point rx_wall_time,
                 std::size_t batch_frames
@@ -589,7 +597,7 @@ int main(int argc, char** argv) {
                 gimbal_in_gimbal_odom.linear() = utils::rpy2matrix(
                     Vec3(
                         angles::from_degrees(state.roll),
-                        angles::from_degrees(state.pitch),
+                        angles::from_degrees(telemetry_pitch_sign * state.pitch),
                         angles::from_degrees(state.yaw)
                     ),
                     utils::RPYOrder::ZYX
