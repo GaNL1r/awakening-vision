@@ -212,6 +212,8 @@ endif()
 
 awakening_add_executable(standard SOURCES src/runtime/standard.cpp LINKS ${STANDARD_LINKS})
 awakening_add_executable(heavy_aimer_test TOOL SOURCES tests/heavy_aimer_test.cpp LINKS ${PROJECT_NAME}_auto_aim ${PROJECT_NAME}_utils)
+add_executable(roi_safety_test tests/roi_safety_test.cpp)
+target_link_libraries(roi_safety_test PRIVATE ${OpenCV_LIBS} Eigen3::Eigen)
 awakening_add_executable(pnp_frame TOOL SOURCES tests/pnp_frame.cpp LINKS ${PROJECT_NAME}_auto_aim ${PROJECT_NAME}_utils ${PROJECT_NAME}_web)
 awakening_add_executable(control_test TOOL SOURCES src/runtime/test/control_test.cpp LINKS ${PROJECT_NAME}_web)
 awakening_add_executable(calibration_capture TOOL SOURCES calibration/capture.cpp)

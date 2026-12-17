@@ -830,11 +830,9 @@ std::vector<std::tuple<int, bool, Light>> ArmorTarget::match_light(
     );
     const cv::Rect img_rect(0, 0, image_size.width, image_size.height);
 
-    if ((rect & img_rect).area() <= 0) {
+    if (!utils::is_valid_roi(rect, image_size)) {
         return img_rect;
     }
-
-    rect &= img_rect;
 
     double rect_w = std::max<double>(rect.width, 1.0);
     double rect_h = std::max<double>(rect.height, 1.0);
@@ -851,31 +849,73 @@ std::vector<std::tuple<int, bool, Light>> ArmorTarget::match_light(
 
     double cx = rect.x + rect.width / 2.0;
     double cy = rect.y + rect.height / 2.0;
-    cv::Rect ratio_rect(
-        static_cast<int>(cx - target_w / 2.0),
-        static_cast<int>(cy - target_h / 2.0),
-        static_cast<int>(target_w),
-        static_cast<int>(target_h)
+    double ratio_x1 = cx - target_w / 2.0;
+    double ratio_y1 = cy - target_h / 2.0;
+    double ratio_x2 = cx + target_w / 2.0;
+    double ratio_y2 = cy + target_h / 2.0;
+    if (!std::isfinite(ratio_x1) || !std::isfinite(ratio_y1) || !std::isfinite(ratio_x2)
+        || !std::isfinite(ratio_y2))
+    {
+        return img_rect;
+    }
+    ratio_x1 = std::clamp(ratio_x1, 0.0, static_cast<double>(image_size.width));
+    ratio_y1 = std::clamp(ratio_y1, 0.0, static_cast<double>(image_size.height));
+    ratio_x2 = std::clamp(ratio_x2, 0.0, static_cast<double>(image_size.width));
+    ratio_y2 = std::clamp(ratio_y2, 0.0, static_cast<double>(image_size.height));
+    if (ratio_x2 <= ratio_x1 || ratio_y2 <= ratio_y1) {
+        return img_rect;
+    }
+    cv::Rect ratio_rect = utils::clip_rect_to_image(
+        cv::Rect(
+            static_cast<int>(std::floor(ratio_x1)),
+            static_cast<int>(std::floor(ratio_y1)),
+            std::max(1, static_cast<int>(std::ceil(ratio_x2) - std::floor(ratio_x1))),
+            std::max(1, static_cast<int>(std::ceil(ratio_y2) - std::floor(ratio_y1)))
+        ),
+        image_size
     );
-    ratio_rect &= img_rect;
+    if (!utils::is_valid_roi(ratio_rect, image_size) || ratio_rect.width <= 0
+        || ratio_rect.height <= 0)
+    {
+        return img_rect;
+    }
 
     double dt = std::chrono::duration<double>(timestamp - last_update).count();
     double lost_dt = cfg.lost_time_thres;
+    if (!(lost_dt > 1e-6) || !std::isfinite(dt)) {
+        return img_rect;
+    }
     const double dt_clamped = std::clamp(dt, 0.0, lost_dt);
 
-    int base_side = std::max(ratio_rect.width, ratio_rect.height);
-    int max_side = std::max(image_size.width, image_size.height);
-    int side = static_cast<int>(base_side + (max_side - base_side) * (dt_clamped / lost_dt));
-    if (dt >= lost_dt)
-        side = max_side;
-
-    int square_cx = ratio_rect.x + ratio_rect.width / 2;
-    int square_cy = ratio_rect.y + ratio_rect.height / 2;
-    cv::Rect square(square_cx - side / 2, square_cy - side / 2, side, side);
-    square &= img_rect;
+    const double base_side = std::max(ratio_rect.width, ratio_rect.height);
+    const double max_side = std::max(image_size.width, image_size.height);
+    const double side =
+        std::clamp(base_side + (max_side - base_side) * (dt_clamped / lost_dt), 0.0, max_side);
+    const double square_cx = ratio_rect.x + ratio_rect.width / 2.0;
+    const double square_cy = ratio_rect.y + ratio_rect.height / 2.0;
+    const double square_x1 =
+        std::clamp(square_cx - side / 2.0, 0.0, static_cast<double>(image_size.width));
+    const double square_y1 =
+        std::clamp(square_cy - side / 2.0, 0.0, static_cast<double>(image_size.height));
+    const double square_x2 =
+        std::clamp(square_cx + side / 2.0, 0.0, static_cast<double>(image_size.width));
+    const double square_y2 =
+        std::clamp(square_cy + side / 2.0, 0.0, static_cast<double>(image_size.height));
+    if (square_x2 <= square_x1 || square_y2 <= square_y1) {
+        return img_rect;
+    }
+    cv::Rect square = utils::clip_rect_to_image(
+        cv::Rect(
+            static_cast<int>(std::floor(square_x1)),
+            static_cast<int>(std::floor(square_y1)),
+            std::max(1, static_cast<int>(std::ceil(square_x2) - std::floor(square_x1))),
+            std::max(1, static_cast<int>(std::ceil(square_y2) - std::floor(square_y1)))
+        ),
+        image_size
+    );
 
     // 过小的聚焦框没有检测价值，而且会让 resize 放大时读越界；退化为全图。
-    if (square.width < 64 || square.height < 64) {
+    if (!utils::is_valid_roi(square, image_size) || square.width < 64 || square.height < 64) {
         return img_rect;
     }
 
@@ -888,9 +928,9 @@ std::vector<std::tuple<int, bool, Light>> ArmorTarget::match_light(
     const cv::Size& image_size
 ) const noexcept {
     auto pts = expanded_pts(timestamp, camera_cv_in_odom, camera_info);
-    cv::Rect rect = cv::boundingRect(pts);
+    cv::Rect rect = utils::safe_bounding_rect(pts, image_size);
     const cv::Rect img_rect = cv::Rect(0, 0, image_size.width, image_size.height);
-    if ((rect & img_rect).area() <= 0) {
+    if (rect.empty()) {
         return img_rect;
     }
     return rect;
@@ -906,11 +946,23 @@ std::vector<std::tuple<int, bool, Light>> ArmorTarget::match_light(
     const int armors_num = armor_num();
     pts.reserve(armors_num * 4);
     for (int id = 0; id < armors_num; ++id) {
+        const auto pose_in_camera_cv =
+            camera_cv_in_odom.inverse()
+            * armor_pose(tmp_target_state.x.data(), id, armors_num, target_number);
+        if (!pose_in_camera_cv.translation().allFinite()
+            || pose_in_camera_cv.translation().z() <= 0.1)
+        {
+            continue;
+        }
         for (const bool is_left: { true, false }) {
             const auto light =
                 predict_light(id, is_left, tmp_target_state, camera_info, camera_cv_in_odom);
-            pts.push_back(light.first);
-            pts.push_back(light.second);
+            if (std::isfinite(light.first.x) && std::isfinite(light.first.y)) {
+                pts.push_back(light.first);
+            }
+            if (std::isfinite(light.second.x) && std::isfinite(light.second.y)) {
+                pts.push_back(light.second);
+            }
         }
     }
     return pts;

@@ -463,7 +463,15 @@ struct RuneDetector::Impl {
     RuneDetection
     detect(const CommonFrame& frame, const cv::Rect& focus, EnemyColor enemy_color) const noexcept {
         RuneDetection result;
-        cv::Mat roi = frame.img_frame.src_img(focus);
+        const auto& src_img = frame.img_frame.src_img;
+        if (src_img.empty()) {
+            return result;
+        }
+        cv::Rect safe_focus = utils::clip_rect_to_image(focus, src_img.size());
+        if (safe_focus.empty()) {
+            safe_focus = cv::Rect(0, 0, src_img.cols, src_img.rows);
+        }
+        cv::Mat roi = src_img(safe_focus);
         if (net_detector_) {
             utils::NetDetectorBase::OutPut net_output;
             net_output = net_detector_->detect(roi, frame.img_frame.format);
@@ -473,7 +481,7 @@ struct RuneDetector::Impl {
             result.fan_blades = rune_infer_->process(net_output.outputs.front());
             for (auto& fan_blade: result.fan_blades) {
                 fan_blade.transform(net_output.transform_matrix);
-                fan_blade.add_offset(focus.tl());
+                fan_blade.add_offset(safe_focus.tl());
             }
         }
         CVCtx cv1;
@@ -491,22 +499,22 @@ struct RuneDetector::Impl {
         color_filter(cv1, frame.img_frame.format, enemy_color);
         result.fan_targets = get_rune_fan_targets(cv1);
         result.rune_flowing_lights = get_rune_flowings(cv1);
-        auto roi_center = cv::Point2f(focus.width / 2.0, focus.height / 2.0);
-        double side = focus.width / 2.0;
+        auto roi_center = cv::Point2f(safe_focus.width / 2.0, safe_focus.height / 2.0);
+        double side = safe_focus.width / 2.0;
         cv::Rect focus_r =
             cv::Rect(roi_center.x - side / 2.0, roi_center.y - side / 2.0, side, side);
         result.rune_rs = get_rune_rs(cv1, focus_r);
         for (auto& rune_r: result.rune_rs) {
             rune_r.color = get_color(cv1.src, rune_r.rr.boundingRect2f(), frame.img_frame.format);
-            rune_r.add_offset(focus.tl());
+            rune_r.add_offset(safe_focus.tl());
         }
         for (auto& rune_flowing_light: result.rune_flowing_lights) {
-            rune_flowing_light.add_offset(focus.tl());
+            rune_flowing_light.add_offset(safe_focus.tl());
         }
         for (auto& fan_target: result.fan_targets) {
             fan_target.color =
                 get_color(cv1.src, fan_target.rr.boundingRect2f(), frame.img_frame.format);
-            fan_target.add_offset(focus.tl());
+            fan_target.add_offset(safe_focus.tl());
         }
         return result;
     }

@@ -4,7 +4,10 @@
 #include <Eigen/src/Core/Matrix.h>
 #include <Eigen/src/Geometry/Quaternion.h>
 #include <ceres/jet.h>
+#include <algorithm>
+#include <cstdint>
 #include <cmath>
+#include <limits>
 #include <numbers>
 #include <opencv2/calib3d.hpp>
 #include <opencv2/core/eigen.hpp>
@@ -13,6 +16,7 @@
 #include <optional>
 #include <pwd.h>
 #include <regex>
+#include <type_traits>
 #include <utility>
 #include <vector>
 namespace awakening::utils {
@@ -590,17 +594,176 @@ golden_section_search(Func&& f, T left, T right, T eps = static_cast<T>(1e-4)) {
 
     return (f1 < f2) ? x1 : x2;
 }
+[[nodiscard]] inline bool
+is_valid_roi(const cv::Rect& rect, const cv::Size& img_size) noexcept {
+    if (img_size.width <= 0 || img_size.height <= 0 || rect.x < 0 || rect.y < 0
+        || rect.width <= 0 || rect.height <= 0)
+    {
+        return false;
+    }
+
+    return static_cast<int64_t>(rect.x) + static_cast<int64_t>(rect.width) <= img_size.width
+        && static_cast<int64_t>(rect.y) + static_cast<int64_t>(rect.height) <= img_size.height;
+}
+
+[[nodiscard]] inline cv::Rect
+clip_rect_to_image(const cv::Rect& rect, const cv::Size& img_size) noexcept {
+    if (img_size.width <= 0 || img_size.height <= 0 || rect.width <= 0 || rect.height <= 0) {
+        return {};
+    }
+
+    const int64_t rect_x1 = rect.x;
+    const int64_t rect_y1 = rect.y;
+    const int64_t rect_x2 = rect_x1 + static_cast<int64_t>(rect.width);
+    const int64_t rect_y2 = rect_y1 + static_cast<int64_t>(rect.height);
+
+    const int64_t x1 = std::max<int64_t>(rect_x1, 0);
+    const int64_t y1 = std::max<int64_t>(rect_y1, 0);
+    const int64_t x2 = std::min<int64_t>(rect_x2, img_size.width);
+    const int64_t y2 = std::min<int64_t>(rect_y2, img_size.height);
+
+    if (x2 <= x1 || y2 <= y1) {
+        return {};
+    }
+
+    return cv::Rect(
+        static_cast<int>(x1),
+        static_cast<int>(y1),
+        static_cast<int>(x2 - x1),
+        static_cast<int>(y2 - y1)
+    );
+}
+
+[[nodiscard]] inline cv::Rect safe_bounding_rect(
+    const std::vector<cv::Point2f>& pts,
+    const cv::Size& img_size,
+    double margin_factor = 2.0
+) noexcept {
+    if (img_size.width <= 0 || img_size.height <= 0) {
+        return {};
+    }
+
+    bool has_finite_point = false;
+    double min_x = 0.0;
+    double min_y = 0.0;
+    double max_x = 0.0;
+    double max_y = 0.0;
+    for (const auto& pt: pts) {
+        const double x = pt.x;
+        const double y = pt.y;
+        if (!std::isfinite(x) || !std::isfinite(y)) {
+            continue;
+        }
+
+        if (!has_finite_point) {
+            min_x = max_x = x;
+            min_y = max_y = y;
+            has_finite_point = true;
+            continue;
+        }
+
+        min_x = std::min(min_x, x);
+        min_y = std::min(min_y, y);
+        max_x = std::max(max_x, x);
+        max_y = std::max(max_y, y);
+    }
+
+    if (!has_finite_point) {
+        return {};
+    }
+
+    const double image_width = img_size.width;
+    const double image_height = img_size.height;
+    const double intersection_x1 = std::max(min_x, 0.0);
+    const double intersection_y1 = std::max(min_y, 0.0);
+    const double intersection_x2 = std::min(max_x, image_width);
+    const double intersection_y2 = std::min(max_y, image_height);
+    if (intersection_x2 <= intersection_x1 || intersection_y2 <= intersection_y1) {
+        return {};
+    }
+
+    const double margin =
+        (std::isfinite(margin_factor) && margin_factor > 0.0) ? margin_factor : 0.0;
+    constexpr double int_max = std::numeric_limits<int>::max();
+    const double min_bound_x = std::max(-int_max, -margin * image_width);
+    const double max_bound_x = std::min(int_max, (1.0 + margin) * image_width);
+    const double min_bound_y = std::max(-int_max, -margin * image_height);
+    const double max_bound_y = std::min(int_max, (1.0 + margin) * image_height);
+
+    min_x = std::clamp(min_x, min_bound_x, max_bound_x);
+    min_y = std::clamp(min_y, min_bound_y, max_bound_y);
+    max_x = std::clamp(max_x, min_bound_x, max_bound_x);
+    max_y = std::clamp(max_y, min_bound_y, max_bound_y);
+
+    const int x1 = static_cast<int>(std::floor(min_x));
+    const int y1 = static_cast<int>(std::floor(min_y));
+    const int x2 = static_cast<int>(std::ceil(max_x));
+    const int y2 = static_cast<int>(std::ceil(max_y));
+    const int64_t width = std::max<int64_t>(1, static_cast<int64_t>(x2) - x1);
+    const int64_t height = std::max<int64_t>(1, static_cast<int64_t>(y2) - y1);
+    if (width > std::numeric_limits<int>::max()
+        || height > std::numeric_limits<int>::max())
+    {
+        return cv::Rect(0, 0, img_size.width, img_size.height);
+    }
+
+    return cv::Rect(x1, y1, static_cast<int>(width), static_cast<int>(height));
+}
+
 template<typename RectType>
-inline RectType
+[[nodiscard]] inline RectType
 expand_and_clip_rect(const RectType& rect, double expand_ratio, const cv::Size& img_size) {
-    RectType r = rect;
-    r.x -= (r.width * (expand_ratio - 1.0) * 0.5);
-    r.y -= (r.height * (expand_ratio - 1.0) * 0.5);
-    r.width = (r.width * expand_ratio);
-    r.height = (r.height * expand_ratio);
-    RectType img_rect(0, 0, img_size.width, img_size.height);
-    r = r & img_rect;
-    return r;
+    if (!std::isfinite(expand_ratio) || expand_ratio <= 0.0 || rect.width <= 0
+        || rect.height <= 0 || img_size.width <= 0 || img_size.height <= 0)
+    {
+        return {};
+    }
+
+    const double rect_x = rect.x;
+    const double rect_y = rect.y;
+    const double rect_width = rect.width;
+    const double rect_height = rect.height;
+    if (!std::isfinite(rect_x) || !std::isfinite(rect_y) || !std::isfinite(rect_width)
+        || !std::isfinite(rect_height))
+    {
+        return {};
+    }
+
+    const double half_growth_x = rect_width * (expand_ratio - 1.0) * 0.5;
+    const double half_growth_y = rect_height * (expand_ratio - 1.0) * 0.5;
+    const double image_width = img_size.width;
+    const double image_height = img_size.height;
+
+    const double x1 = std::clamp(rect_x - half_growth_x, 0.0, image_width);
+    const double y1 = std::clamp(rect_y - half_growth_y, 0.0, image_height);
+    const double x2 = std::clamp(rect_x + rect_width + half_growth_x, 0.0, image_width);
+    const double y2 = std::clamp(rect_y + rect_height + half_growth_y, 0.0, image_height);
+    if (x2 <= x1 || y2 <= y1) {
+        return {};
+    }
+
+    using Coordinate = typename RectType::value_type;
+    if constexpr (std::is_integral_v<Coordinate>) {
+        const int ix1 = static_cast<int>(std::floor(x1));
+        const int iy1 = static_cast<int>(std::floor(y1));
+        const int ix2 = static_cast<int>(std::ceil(x2));
+        const int iy2 = static_cast<int>(std::ceil(y2));
+        const int64_t width = static_cast<int64_t>(ix2) - ix1;
+        const int64_t height = static_cast<int64_t>(iy2) - iy1;
+        if (width <= 0 || height <= 0 || width > std::numeric_limits<int>::max()
+            || height > std::numeric_limits<int>::max())
+        {
+            return {};
+        }
+        return RectType(ix1, iy1, static_cast<int>(width), static_cast<int>(height));
+    } else {
+        return RectType(
+            static_cast<Coordinate>(x1),
+            static_cast<Coordinate>(y1),
+            static_cast<Coordinate>(x2 - x1),
+            static_cast<Coordinate>(y2 - y1)
+        );
+    }
 }
 
 template<typename T>

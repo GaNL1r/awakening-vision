@@ -507,6 +507,10 @@ struct ArmorDetector::Impl {
         double bin_threshold,
         const std::optional<cv::Mat>& _gray = std::nullopt
     ) const noexcept {
+        bbox = utils::clip_rect_to_image(bbox, src.size());
+        if (bbox.empty()) {
+            return {};
+        }
         const auto detect_roi = src(bbox);
         cv::Mat gray;
         if (_gray.has_value()) {
@@ -606,10 +610,17 @@ struct ArmorDetector::Impl {
         const std::optional<cv::Rect>& detect_light
     ) const {
         const auto& src_img = frame.img_frame.src_img;
+        if (src_img.empty()) {
+            return { {}, {} };
+        }
+        cv::Rect safe_net_focus = utils::clip_rect_to_image(net_focus, src_img.size());
+        if (safe_net_focus.empty()) {
+            safe_net_focus = cv::Rect(0, 0, src_img.cols, src_img.rows);
+        }
         // 聚焦 ROI 是图像子矩阵（行不连续）。OpenCV 的 resize 在非连续输入上配合
         // 其 TBB 并行 worker 时，偶发在 imgproc 内读到无效内存而 SIGSEGV；先复制成
         // 连续内存再送入网络预处理，网络输入尺寸小，复制开销可以接受。
-        const cv::Mat roi_view = src_img(net_focus);
+        const cv::Mat roi_view = src_img(safe_net_focus);
         const cv::Mat roi = roi_view.isContinuous() ? roi_view : roi_view.clone();
         utils::NetDetectorBase::OutPut net_output;
         std::vector<Light> lights;
@@ -639,53 +650,58 @@ struct ArmorDetector::Impl {
                 }
                 armor.tidy();
                 armor.transform(net_output.transform_matrix);
-                armor.add_offset(net_focus.tl());
+                armor.add_offset(safe_net_focus.tl());
             }
         }
 
         if (detect_light) {
-            cv::Mat gray;
-            cv::cvtColor(frame.img_frame.src_img(*detect_light), gray, cv::COLOR_BGR2GRAY);
-            double bin_threshold = params_.cv_params.light_params.bin_threshold;
-            if (params_.cv_params.light_params.net_ref_threshold_tol > 0) {
-                std::vector<std::pair<cv::Point2f, cv::Point2f>> net_lights;
-                auto trans_local = [&](const cv::Point2f& pt) {
-                    return (pt - cv::Point2f(detect_light->tl()));
-                };
-                for (auto& armor: result) {
-                    if (armor.color_classifier) {
-                        auto l =
-                            armor.color_classifier->light_colors[Armor::ColorClassifierCtx::LEFT];
-                        auto r =
-                            armor.color_classifier->light_colors[Armor::ColorClassifierCtx::RIGHT];
-                        auto key_points = armor.key_points.landmarks();
-                        if (l != ArmorColor::NONE) {
-                            net_lights.emplace_back(
-                                trans_local(key_points[ArmorKeyPointsIndex::LEFT_TOP]),
-                                trans_local(key_points[ArmorKeyPointsIndex::LEFT_BOTTOM])
-                            );
-                        }
-                        if (r != ArmorColor::NONE) {
-                            net_lights.emplace_back(
-                                trans_local(key_points[ArmorKeyPointsIndex::RIGHT_TOP]),
-                                trans_local(key_points[ArmorKeyPointsIndex::RIGHT_BOTTOM])
-                            );
+            const cv::Rect safe_detect_light =
+                utils::clip_rect_to_image(*detect_light, src_img.size());
+            if (!safe_detect_light.empty()) {
+                cv::Mat gray;
+                cv::cvtColor(src_img(safe_detect_light), gray, cv::COLOR_BGR2GRAY);
+                double bin_threshold = params_.cv_params.light_params.bin_threshold;
+                if (params_.cv_params.light_params.net_ref_threshold_tol > 0) {
+                    std::vector<std::pair<cv::Point2f, cv::Point2f>> net_lights;
+                    auto trans_local = [&](const cv::Point2f& pt) {
+                        return (pt - cv::Point2f(safe_detect_light.tl()));
+                    };
+                    for (auto& armor: result) {
+                        if (armor.color_classifier) {
+                            auto l = armor.color_classifier
+                                         ->light_colors[Armor::ColorClassifierCtx::LEFT];
+                            auto r = armor.color_classifier
+                                         ->light_colors[Armor::ColorClassifierCtx::RIGHT];
+                            auto key_points = armor.key_points.landmarks();
+                            if (l != ArmorColor::NONE) {
+                                net_lights.emplace_back(
+                                    trans_local(key_points[ArmorKeyPointsIndex::LEFT_TOP]),
+                                    trans_local(key_points[ArmorKeyPointsIndex::LEFT_BOTTOM])
+                                );
+                            }
+                            if (r != ArmorColor::NONE) {
+                                net_lights.emplace_back(
+                                    trans_local(key_points[ArmorKeyPointsIndex::RIGHT_TOP]),
+                                    trans_local(key_points[ArmorKeyPointsIndex::RIGHT_BOTTOM])
+                                );
+                            }
                         }
                     }
+                    const auto threshold = cal_light_threshold(gray, net_lights);
+                    bin_threshold =
+                        threshold - params_.cv_params.light_params.net_ref_threshold_tol;
                 }
-                const auto threshold = cal_light_threshold(gray, net_lights);
-                bin_threshold = threshold - params_.cv_params.light_params.net_ref_threshold_tol;
-            }
 
-            lights = detect_lights(
-                frame.img_frame.src_img,
-                frame.img_frame.format,
-                *detect_light,
-                bin_threshold,
-                std::make_optional<cv::Mat>(gray)
-            );
-            for (auto& light: lights) {
-                light.add_offset(detect_light->tl());
+                lights = detect_lights(
+                    src_img,
+                    frame.img_frame.format,
+                    safe_detect_light,
+                    bin_threshold,
+                    std::make_optional<cv::Mat>(gray)
+                );
+                for (auto& light: lights) {
+                    light.add_offset(safe_detect_light.tl());
+                }
             }
         }
 
@@ -701,9 +717,16 @@ struct ArmorDetector::Impl {
     std::tuple<std::vector<Light>, std::vector<Armor>>
     detect_cv(const CommonFrame& frame, const std::optional<cv::Rect>& detect_light) const {
         const auto& src_img = frame.img_frame.src_img;
+        if (src_img.empty()) {
+            return { {}, {} };
+        }
         auto bbox = detect_light
             ? detect_light.value()
             : cv::Rect(0, 0, frame.img_frame.src_img.cols, frame.img_frame.src_img.rows);
+        bbox = utils::clip_rect_to_image(bbox, src_img.size());
+        if (bbox.empty()) {
+            bbox = cv::Rect(0, 0, src_img.cols, src_img.rows);
+        }
 
         std::vector<Light> lights;
         std::vector<Armor> result;
@@ -758,6 +781,13 @@ struct ArmorDetector::Impl {
     std::tuple<std::vector<Light>, std::vector<Armor>>
     detect_yolo(const CommonFrame& frame, const cv::Rect& net_focus) const {
         const auto& src_img = frame.img_frame.src_img;
+        if (src_img.empty()) {
+            return { {}, {} };
+        }
+        cv::Rect safe_net_focus = utils::clip_rect_to_image(net_focus, src_img.size());
+        if (safe_net_focus.empty()) {
+            safe_net_focus = cv::Rect(0, 0, src_img.cols, src_img.rows);
+        }
         cv::Mat bgr_img;
         switch (frame.img_frame.format) {
             case PixelFormat::BGR:
@@ -771,7 +801,7 @@ struct ArmorDetector::Impl {
                 break;
         }
 
-        std::vector<Armor> result = yolo_detector_->detect(bgr_img, net_focus);
+        std::vector<Armor> result = yolo_detector_->detect(bgr_img, safe_net_focus);
         if (result.empty()) {
             return { {}, {} };
         }
