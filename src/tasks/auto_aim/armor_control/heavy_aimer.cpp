@@ -865,8 +865,8 @@ struct HeavyAimer::Impl {
     aim(const ArmorTarget& target,
         double bullet_speed,
         const ISO3& shoot_in_gimbal_odom,
-        const ISO3& gimbal_in_gimbal_odom) {
-        const TimePoint now = Clock::now();
+        const ISO3& gimbal_in_gimbal_odom,
+        const TimePoint& now) {
         GimbalCmd cmd;
         cmd.timestamp = now;
 
@@ -1022,7 +1022,12 @@ struct HeavyAimer::Impl {
             shoot_in_gimbal_odom
         );
 
-        cmd.aim_point.pose = base_armors[selected_id];
+        if (center_mode) {
+            cmd.aim_point.pose = ISO3::Identity();
+            cmd.aim_point.pose.translation() = solution.control.point_in_odom;
+        } else {
+            cmd.aim_point.pose = base_armors[selected_id];
+        }
         cmd.aim_point.frame_id = base_impact_target.get_target_state().frame_id;
         cmd.target_yaw = angles::to_degrees(solution.control.yaw_rad);
         cmd.target_pitch = angles::to_degrees(solution.control.pitch_rad);
@@ -1136,9 +1141,10 @@ GimbalCmd HeavyAimer::aim(
     const ArmorTarget& target,
     double bullet_speed,
     const ISO3& shoot_in_gimbal_odom,
-    const ISO3& gimbal_in_gimbal_odom
+    const ISO3& gimbal_in_gimbal_odom,
+    const TimePoint& now
 ) {
-    return impl_->aim(target, bullet_speed, shoot_in_gimbal_odom, gimbal_in_gimbal_odom);
+    return impl_->aim(target, bullet_speed, shoot_in_gimbal_odom, gimbal_in_gimbal_odom, now);
 }
 
 void HeavyAimer::reset() {

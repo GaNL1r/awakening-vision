@@ -140,7 +140,7 @@ void test_config_parsing_and_yaml() {
     const auto dong = YAML::LoadFile("config/dong.yaml");
     HeavyAimer dong_aimer(dong["heavy_aimer"]);
     require(dong_aimer.enabled(), "dong.yaml must enable heavy_aimer");
-    require(dong_aimer.strategy() == HeavyAimStrategy::SingleOrCenter, "dong.yaml strategy");
+    require(dong_aimer.strategy() == HeavyAimStrategy::CenterOnly, "dong.yaml strategy");
     require(dong_aimer.center_z_mode() == CenterAxisZMode::Auto, "dong.yaml center_z_mode");
 
     const auto sentry = YAML::LoadFile("config/sentry.yaml");
@@ -190,6 +190,10 @@ void test_center_geometry_with_translated_shoot() {
     require(
         std::abs(cmd.target_pitch - expected_pitch_deg) < 1e-7,
         "center pitch must target plate-independent z_ref"
+    );
+    require(
+        (cmd.aim_point.pose.translation() - expected_point).norm() < 1e-9,
+        "center mode cmd.aim_point.pose must sit on the front center-axis point"
     );
 
     auto sentry_target = make_target(now, ArmorClass::SENTRY, center, 0.2, 0.0, 0.2, 0.2, 0.3);
@@ -508,6 +512,40 @@ void test_command_conditioning_and_reset() {
     }
 }
 
+void test_center_aim_point_and_explicit_timestamp() {
+    auto config = make_config(true);
+    config["cmd_lpf_tau_s"] = 0.02;
+    config["cmd_rate_limit_dps"] = 90.0;
+    HeavyAimer aimer(config);
+
+    const ISO3 shoot = pose_with_yaw(0.0);
+    const ISO3 gimbal = pose_with_yaw(0.0);
+    const TimePoint t0 = Clock::now();
+    const Vec3 center(2.0, 0.0, -0.22);
+    const double r = 0.22;
+    const Vec3 expected_front(center.x() - r, center.y(), center.z());
+
+    for (int step = 0; step < 50; ++step) {
+        const TimePoint now = t0 + std::chrono::milliseconds(step * 52);
+        const double car_yaw = -0.5 + 3.1 * (step * 0.052);
+        const auto target =
+            make_target(now, ArmorClass::NO2, center, car_yaw, 3.1, 0.0, r, r);
+        const auto cmd = aimer.aim(target, 11.5, shoot, gimbal, now);
+        require(cmd.appear && cmd.is_valid(), "explicit-timestamp command must be valid");
+        require(aimer.is_center_mode_active(), "center_only must activate center mode");
+        require(
+            (cmd.aim_point.pose.translation() - expected_front).norm() < 1e-7,
+            "center_mode aim_point must remain fixed on front center axis across plate rotation"
+        );
+        if (step > 0) {
+            require(
+                std::abs(cmd.v_yaw) < 1e-4 && std::abs(cmd.v_pitch) < 1e-4,
+                "stationary spinning target with explicit timestamps must yield near-zero v_yaw/v_pitch"
+            );
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -517,6 +555,7 @@ int main() {
     test_fire_window_precision_delay_and_gate();
     test_strategy_selection();
     test_command_conditioning_and_reset();
+    test_center_aim_point_and_explicit_timestamp();
     std::cout << "PASS: heavy_aimer_test\n";
     return 0;
 }

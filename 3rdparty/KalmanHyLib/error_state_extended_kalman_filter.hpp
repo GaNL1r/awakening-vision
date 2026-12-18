@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <cassert>
+#include <cmath>
 #include <ceres/jet.h>
 #include <functional>
 #include <limits>
@@ -350,6 +351,7 @@ public:
         MatrixX1 delta_iter = delta_x;
         MatrixXX P_iter = P_delta;
         Eigen::MatrixXd K(N_X, total_dim);
+        std::vector<double> obs_r_scale(obs_list.size(), 1.0);
 
         for (int iter = 0; iter < iteration_num; ++iter) {
             MatrixX1 x_eval = x_nominal;
@@ -360,6 +362,7 @@ public:
                 x_eval += delta_iter;
 
             int offset = 0;
+            size_t obs_idx = 0;
             for (auto& obs: obs_list) {
                 Eigen::MatrixXd Hk, Rk;
                 Eigen::VectorXd rk;
@@ -399,11 +402,26 @@ public:
                 }
 
                 int d = obs->dim();
+                if (iter == 0) {
+                    const Eigen::MatrixXd Sk = Hk * P_iter * Hk.transpose() + Rk;
+                    const double d2 = rk.dot(Sk.ldlt().solve(rk));
+                    // Normalized per-DOF Mahalanobis distance so 3.0 / 6.0 thresholds apply consistently across 1D and 4D obs.
+                    const double mahal = std::sqrt(std::max(0.0, d2) / std::max(1, d));
+                    double scale = 1.0;
+                    if (mahal > 6.0) {
+                        scale = 1e6;
+                    } else if (mahal > 3.0) {
+                        const double ratio = mahal / 3.0;
+                        scale = ratio * ratio;
+                    }
+                    obs_r_scale[obs_idx] = scale;
+                }
                 H.block(offset, 0, d, N_X) = Hk;
                 residual.segment(offset, d) = rk;
-                R.block(offset, offset, d, d) = Rk;
+                R.block(offset, offset, d, d) = obs_r_scale[obs_idx] * Rk;
 
                 offset += d;
+                ++obs_idx;
             }
 
             const Eigen::MatrixXd S = H * P_iter * H.transpose() + R;

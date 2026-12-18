@@ -107,7 +107,8 @@ void ArmorTarget::reset(
     Eigen::DiagonalMatrix<double, X_N> p0;
     p0.diagonal().setZero();
     p0.diagonal()[idx::CX] = p0.diagonal()[idx::CY] = p0.diagonal()[idx::CZ] = 1;
-    p0.diagonal()[idx::VCX] = p0.diagonal()[idx::VCY] = p0.diagonal()[idx::VCZ] = 10;
+    p0.diagonal()[idx::VCX] = p0.diagonal()[idx::VCY] = 2.0;
+    p0.diagonal()[idx::VCZ] = 0.05;
     p0.diagonal()[idx::C_ROT_Z] = 0.05;
     p0.diagonal()[idx::C_ROT_Y] = p0.diagonal()[idx::C_ROT_X] = 0.01;
     p0.diagonal()[idx::LOG_R1] = p0.diagonal()[idx::LOG_R2] = 0.05;
@@ -226,7 +227,6 @@ bool ArmorTarget::armor_pnp(
         const double armor_pitch = (a.number == auto_aim::ArmorClass::OUTPOST)
             ? -auto_aim::FIFTTEN_DEGREE_RAD
             : auto_aim::FIFTTEN_DEGREE_RAD;
-        auto center = [](const cv::Point2f& a, const cv::Point2f& b) { return (a + b) * 0.5f; };
         auto eval_yaw = [&](double yaw) -> double {
             auto a_pose_in_odom = a.pose;
             Vec3 search_rpy(0.0, armor_pitch, yaw);
@@ -240,42 +240,35 @@ bool ArmorTarget::armor_pnp(
                 a_pose_in_camera_cv
             );
 
-            double error =
-                0.0; //因为识别角点垂直实际灯条的噪声对姿态影响最大，利用中点误差为其平均误差将其作为约束，这个思想与灯条观测设计思想一致
-            error += cv::norm(
-                center(
-                    img_points[ArmorKeyPointsIndex::LEFT_TOP],
-                    img_points[ArmorKeyPointsIndex::RIGHT_TOP]
-                )
-                - center(
-                    key_points[ArmorKeyPointsIndex::LEFT_TOP],
-                    key_points[ArmorKeyPointsIndex::RIGHT_TOP]
-                )
-            );
-
-            error += cv::norm(
-                center(
-                    img_points[ArmorKeyPointsIndex::LEFT_BOTTOM],
-                    img_points[ArmorKeyPointsIndex::RIGHT_BOTTOM]
-                )
-                - center(
-                    key_points[ArmorKeyPointsIndex::LEFT_BOTTOM],
-                    key_points[ArmorKeyPointsIndex::RIGHT_BOTTOM]
-                )
-            );
-
+            // Use all 4 corners so lateral plate width (133/225 mm) constrains yaw directly.
+            double error = 0.0;
+            for (int ci = 0; ci < 4; ++ci) {
+                error += cv::norm(img_points[ci] - key_points[ci]);
+            }
             return error;
         };
-        constexpr double SEARCH_RANGE_DEG = 140.0;
-        constexpr double HALF_RANGE_RAD = SEARCH_RANGE_DEG * CV_PI / 180.0 * 0.5;
-        double left = rpy[2] - HALF_RANGE_RAD;
-        double right = rpy[2] + HALF_RANGE_RAD;
+        // Coarse camera-facing sweep avoids trapping golden-section search in IPPE's mirror-flip local minimum.
+        const Vec3 t_cam_to_armor = a.pose.translation() - camera_cv_in_odom.translation();
+        const double facing_yaw = (t_cam_to_armor.head<2>().norm() > 1e-6)
+            ? std::atan2(t_cam_to_armor.y(), t_cam_to_armor.x())
+            : rpy[2];
+        double best_e = std::numeric_limits<double>::infinity();
+        double best_g = facing_yaw;
+        for (int deg = -85; deg <= 85; deg += 5) {
+            const double cand = angles::normalize_angle(facing_yaw + deg * CV_PI / 180.0);
+            const double e = eval_yaw(cand);
+            if (e < best_e) {
+                best_e = e;
+                best_g = cand;
+            }
+        }
+        constexpr double REFINE_HALF_RAD = 6.0 * CV_PI / 180.0;
         double best_yaw = utils::golden_section_search(
             eval_yaw,
-            left,
-            right,
+            best_g - REFINE_HALF_RAD,
+            best_g + REFINE_HALF_RAD,
             1e-4
-        ); //误差天然线性，直接使用黄金分割
+        );
         auto best_pose = a.pose;
         best_pose.linear() = utils::rpy2matrix(Vec3(0.0, armor_pitch, best_yaw));
         a.pose = best_pose;
@@ -355,7 +348,7 @@ void ArmorTarget::predict_ekf(const TimePoint& timestamp) {
         return;
     }
     esekf->set_predict_func(Predict { .dt = dt, .armor_number = target_number, .voter = voter });
-    esekf->set_update_Q([&]() { return process_noise(dt); });
+    esekf->set_update_Q([this, dt]() { return process_noise(dt); });
     target_state.x = esekf->predict();
     target_state.timestamp = timestamp;
     this_id = GLOBAL_ID++;
@@ -389,10 +382,11 @@ int ArmorTarget::update(
         ctx.is_left = is_left;
         ctx.normalized = MEASURE_NORMALIZED;
         const auto observation = get_uvl_measurement(top, bottom, camera_info);
-        const auto u_r = [&](const Eigen::Matrix<double, UVLZ_N, 1>& z) {
+        // Capture length by value: top/bottom refer to add_uva_obs's local key_points which dies before update_multi.
+        const double length = cv::norm(top - bottom); //用灯条长短描述位置误差的强度，可以线性可以log
+        const auto u_r = [this, length](const Eigen::Matrix<double, UVLZ_N, 1>& z) {
             Eigen::Matrix<double, UVLZ_N, UVLZ_N> r;
             r.setZero();
-            auto length = cv::norm(top - bottom); //用灯条长短描述位置误差的强度，可以线性可以log
             // length = std::log1p(length * length);
             const double sigma_px = cfg.r_sigma_px_by_length_ratio * length;
             double sigma_x = sigma_px;
@@ -464,10 +458,9 @@ int ArmorTarget::update(
             obs.push_back(esekf->make_obs(
                 observation_diff,
                 measure_diff,
-                [&](const DiffVecZ& z) {
+                [r_sigma = cfg.r_sigma_armor_lights_depth_diff](const DiffVecZ& z) {
                     Eigen::Matrix<double, DIFFZ_N, DIFFZ_N> r;
                     r.setZero();
-                    auto r_sigma = cfg.r_sigma_armor_lights_depth_diff;
                     // / std::abs(z[0] / getArmorWH(target_number).first); //实际触发到这里的情况深度差都不大，这么映射太猛了
                     // DIFFZ_N 当前为 1，观测只有左右深度差一维，R 只能写 (0,0)。
                     r(0, 0) = r_sigma * r_sigma / 2.0;

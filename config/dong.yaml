@@ -176,7 +176,7 @@ armor_detector:
 #  q_l: 0.0000001
 #  q_h: 0.0000001
 #  q_outpost_dz: 0.01
-#  enable_lights_measure: true
+#  enable_lights_measure: false
 #  light_match_length_ratio_gate: 0.2
 #  light_match_angle_gate: 0.2
 #  light_match_pos_gate_by_length_ratio: 5.0
@@ -202,7 +202,7 @@ armor_tracker:
   armor_match_w_angle_err: 10.0
   armor_match_w_side_length_err: 1.0
 
-  qxyz_common: [5.0, 5.0, 1.0]
+  qxyz_common: [2.0, 2.0, 0.05]
   qyaw_common: 100.0
   qxyz_output: [1.0, 1.0, 0.5]
   qyaw_output: 0.01
@@ -211,7 +211,7 @@ armor_tracker:
   q_wpr: 0.0000001
   q_outpost_dz: 0.01
 
-  enable_lights_measure: true
+  enable_lights_measure: false
   light_match_length_ratio_gate: 0.2
   light_match_angle_gate: 0.2
   light_match_pos_gate_by_length_ratio: 5.0
@@ -300,7 +300,7 @@ heavy_aimer:
   enable: true
   # single_or_center：静止时锁定最佳正对装甲板，旋转时切到车体中轴；
   # center_only：除 BASE 外始终瞄准车体中轴。
-  strategy: single_or_center
+  strategy: center_only
   # 4 板车的中心高度策略：auto / mean / pair。
   # auto 在高低板差较大时锁 pair 0/2，避免换板时 pitch 跳变。
   center_z_mode: auto

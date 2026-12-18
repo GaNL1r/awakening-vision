@@ -56,7 +56,8 @@ public:
     aim(const ArmorTarget& target,
         double bullet_speed,
         const ISO3& shoot_in_gimbal_odom,
-        const ISO3& gimbal_in_gimbal_odom);
+        const ISO3& gimbal_in_gimbal_odom,
+        const TimePoint& now = Clock::now());
 
     void reset();
     [[nodiscard]] std::pair<double, double> get_yaw_pitch_offset() const;
