@@ -39,6 +39,7 @@
 #include "utils/drivers/command_protocol.hpp"
 #include "utils/drivers/serial_driver.hpp"
 #include "utils/drivers/telemetry_protocol.hpp"
+#include "utils/dual_yaw_tf.hpp"
 #include "utils/plotter.hpp"
 #include "utils/semaphore_guard.hpp"
 #include "utils/signal_guard.hpp"
@@ -340,6 +341,30 @@ int main(int argc, char** argv) {
     // 同济状态回传的消息 ID，必须与下位机 InitParam() 的注册一致（见 config/sentry.yaml）。
     const int telemetry_gimbal_id = config["serial"]["telemetry_gimbal_id"].as<int>(-1);
     const int telemetry_shoot_id = config["serial"]["telemetry_shoot_id"].as<int>(-1);
+    const int telemetry_small_yaw_id = config["serial"]["telemetry_small_yaw_id"]
+        ? config["serial"]["telemetry_small_yaw_id"].as<int>(-1)
+        : -1;
+    const auto dual_yaw_kin = utils::tf::DualYawKinematics::load(config["tf"]);
+    if (dual_yaw_kin.enable) {
+        AWAKENING_INFO(
+            "dual_yaw TF enabled: small_yaw_id={} sign={} offset_deg={} "
+            "small_yaw_in_big=({:.4f},{:.4f},{:.4f}) gimbal_in_small=({:.4f},{:.4f},{:.4f})",
+            telemetry_small_yaw_id,
+            dual_yaw_kin.small_yaw_sign,
+            dual_yaw_kin.small_yaw_offset_deg,
+            dual_yaw_kin.small_yaw_in_big_yaw.x(),
+            dual_yaw_kin.small_yaw_in_big_yaw.y(),
+            dual_yaw_kin.small_yaw_in_big_yaw.z(),
+            dual_yaw_kin.gimbal_in_small_yaw.x(),
+            dual_yaw_kin.gimbal_in_small_yaw.y(),
+            dual_yaw_kin.gimbal_in_small_yaw.z()
+        );
+        if (telemetry_small_yaw_id <= 0) {
+            AWAKENING_WARN(
+                "tf.dual_yaw.enable=true 但未配置 serial.telemetry_small_yaw_id，小 Yaw 角将按 0 处理"
+            );
+        }
+    }
     const double pitch_sign = config["serial"]["pitch_sign"].as<double>(-1.0);
     // 固件姿态 pitch 到视觉右手系 ZYX pitch 的符号，默认保持旧行为。
     const double telemetry_pitch_sign = config["serial"]["telemetry_pitch_sign"].as<double>(1.0);
@@ -378,7 +403,7 @@ int main(int argc, char** argv) {
         // 直接在 SerialDriver 单 IO 线程入 TF：按单次 USB 读取批次取最新帧并打接收时刻，
         // 避免经由 Scheduler 并发 TBB 队列乱序与微秒级假间隔污染 TimePoseBuffer。
         serial->set_telemetry_callback(
-            [tf, serial_tf_offset, serial_rx_counter, telemetry_pitch_sign](
+            [tf, serial_tf_offset, serial_rx_counter, telemetry_pitch_sign, dual_yaw_kin](
                 const TongjiTelemetry& state,
                 std::chrono::system_clock::time_point rx_wall_time,
                 std::size_t batch_frames
@@ -396,12 +421,22 @@ int main(int argc, char** argv) {
                     ),
                     utils::RPYOrder::ZYX
                 );
+                gimbal_in_gimbal_odom.translation() =
+                    dual_yaw_kin.compute_gimbal_translation(state);
                 tf->push(
                     SentryFrame::GIMBAL_ODOM,
                     SentryFrame::GIMBAL,
                     packet_time,
                     gimbal_in_gimbal_odom
                 );
+                if (dual_yaw_kin.enable) {
+                    tf->push(
+                        SentryFrame::GIMBAL_ODOM,
+                        SentryFrame::BIG_YAW,
+                        packet_time,
+                        dual_yaw_kin.compute_big_yaw_in_gimbal_odom(state)
+                    );
+                }
             }
         );
     }

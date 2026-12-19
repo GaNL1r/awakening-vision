@@ -21,6 +21,21 @@ Bytes payload(bool reverse=false) {
     g.insert(g.end(),s.begin(),s.end()); return g;
 }
 Bytes frame() { Bytes b; u16(b,28); auto p=payload(); b.insert(b.end(),p.begin(),p.end()); return b; }
+Bytes payload_dual_yaw(int order = 0, float small_yaw = -25.5f) {
+    Bytes g, s, sy;
+    u16(g, 1); f32(g, 12.5f); f32(g, -2.5f); f32(g, 0.5f); u32(g, 1); u32(g, 3);
+    u16(s, 2); f32(s, 20.0f);
+    u16(sy, 3); f32(sy, small_yaw);
+    std::array<Bytes, 3> parts{g, s, sy};
+    const int perms[6][3] = {{0,1,2},{0,2,1},{1,0,2},{1,2,0},{2,0,1},{2,1,0}};
+    Bytes out;
+    for (int idx : perms[order % 6]) out.insert(out.end(), parts[idx].begin(), parts[idx].end());
+    return out;
+}
+Bytes frame_dual_yaw(float small_yaw = -25.5f) {
+    Bytes b; u16(b, 34); auto p = payload_dual_yaw(0, small_yaw);
+    b.insert(b.end(), p.begin(), p.end()); return b;
+}
 template<class F> void wait_for(F f) {
     auto until=std::chrono::steady_clock::now()+3s;
     while (!f() && std::chrono::steady_clock::now()<until) std::this_thread::sleep_for(5ms);
@@ -76,7 +91,52 @@ void protocol_tests() {
     stream.reset(); assert(stream.feed(wire.data(),wire.size(),t+60ms,cb));
     // No CRC: a bit change that leaves valid fields cannot be detected.
     bad=p;bad[2]^=1;assert(TongjiTelemetry::decode(bad.data(),28,7,9,out));
-    std::cout<<"PASS: payload/fields, all split boundaries, 10000 joined frames, timeout/reset, no-CRC limitation\n";
+
+    // 双 Yaw 扩展帧（34B 载荷 / 36B 整帧）：支持 3 个 ID 任意排列，且与 28B 严格互斥。
+    for (int perm = 0; perm < 6; ++perm) {
+        auto dp = payload_dual_yaw(perm, -37.25f);
+        assert(dp.size() == TongjiTelemetry::kDualYawPayloadSize);
+        TongjiTelemetry dout{};
+        assert(TongjiTelemetry::decode(dp.data(), dp.size(), 1, 2, dout, 3));
+        assert(dout.yaw == 12.5f && dout.pitch == -2.5f && dout.roll == 0.5f);
+        assert(dout.bullet_speed == 20.0f && dout.has_small_yaw && dout.small_yaw == -37.25f);
+        // 未启用 small_yaw_id 时必须拒绝 34B 载荷；启用时必须拒绝 28B 载荷。
+        assert(!TongjiTelemetry::decode(dp.data(), dp.size(), 1, 2, dout, -1));
+    }
+    assert(!TongjiTelemetry::decode(p.data(), p.size(), 7, 9, out, 3));
+    for (int bad_sy_id : {0, 1, 2, 32768}) {
+        auto dp = payload_dual_yaw(0, 10.0f);
+        assert(!TongjiTelemetry::decode(dp.data(), dp.size(), 1, 2, out, bad_sy_id));
+    }
+    // NaN / Inf small_yaw 必须被拒绝且不污染输出结构体。
+    {
+        auto dp = payload_dual_yaw(0, 10.0f);
+        dp[30] = 0; dp[31] = 0; dp[32] = 192; dp[33] = 127; // +NaN
+        TongjiTelemetry guard_out{}; guard_out.small_yaw = 42.0f;
+        assert(!TongjiTelemetry::decode(dp.data(), dp.size(), 1, 2, guard_out, 3));
+        assert(guard_out.small_yaw == 42.0f);
+    }
+    auto dwire = frame_dual_yaw(18.75f);
+    assert(dwire.size() == 36);
+    for (size_t split = 0; split <= dwire.size(); ++split) {
+        TelemetryStream dstream(1000ms, TongjiTelemetry::kDualYawPayloadSize);
+        int dcount = 0;
+        auto dcb = [&](const uint8_t* d, size_t n) {
+            TongjiTelemetry dout{};
+            assert(TongjiTelemetry::decode(d, n, 1, 2, dout, 3));
+            assert(dout.has_small_yaw && dout.small_yaw == 18.75f);
+            ++dcount;
+        };
+        assert(dstream.feed(dwire.data(), split, t, dcb));
+        assert(dstream.feed(dwire.data() + split, dwire.size() - split, t, dcb));
+        assert(dcount == 1 && dstream.buffered() == 0);
+    }
+    // 34B 流必须拒绝 28B 帧头
+    {
+        TelemetryStream dstream(1000ms, TongjiTelemetry::kDualYawPayloadSize);
+        assert(!dstream.feed(wire.data(), wire.size(), t, cb));
+    }
+    std::cout<<"PASS: payload/fields (28B + 34B dual-yaw), all split boundaries, 10000 joined frames, timeout/reset, no-CRC limitation\n";
 }
 // 上位机 -> 下位机 线格式：必须与 control-2026 的 InitParam() 注册一致（18 字节）
 void command_tests() {
@@ -273,6 +333,38 @@ void driver_tests() {
     assert(cb_last_yaw.load()==3.5f);
     assert(direct_scheduler.pushed.load()==0);
     direct_driver.stop();
+    // 双 Yaw 36B 扩展帧 PTY 实测 + 非法 small_yaw_id 配置拒绝。
+    {
+        auto bad_sy_cfg = YAML::Clone(c); bad_sy_cfg["telemetry_small_yaw_id"] = 7;
+        bool sy_threw = false;
+        try { SerialDriver nope(bad_sy_cfg, scheduler); } catch (const std::invalid_argument&) { sy_threw = true; }
+        assert(sy_threw);
+
+        Pty dy_pty; Scheduler dy_sched;
+        auto dy_cfg = config(dy_pty.slave);
+        dy_cfg["telemetry_gimbal_id"] = 1;
+        dy_cfg["telemetry_shoot_id"] = 2;
+        dy_cfg["telemetry_small_yaw_id"] = 3;
+        SerialDriver dy_driver(dy_cfg, dy_sched);
+        std::atomic<int> dy_frames{0};
+        std::atomic<float> dy_small_yaw{0.0f};
+        std::atomic<bool> dy_has_small_yaw{false};
+        dy_driver.set_telemetry_callback(
+            [&](const TongjiTelemetry& s, std::chrono::system_clock::time_point, std::size_t n) {
+                dy_frames.fetch_add(static_cast<int>(n));
+                dy_small_yaw.store(s.small_yaw);
+                dy_has_small_yaw.store(s.has_small_yaw);
+            }
+        );
+        dy_driver.start<Tag>("dual_yaw");
+        wait_for([&]{ return dy_driver.statistics().connections == 1; });
+        auto dy_wire = frame_dual_yaw(-42.5f);
+        assert(::write(dy_pty.master, dy_wire.data(), dy_wire.size()) == static_cast<ssize_t>(dy_wire.size()));
+        wait_for([&]{ return dy_frames.load() == 1; });
+        assert(dy_has_small_yaw.load() && dy_small_yaw.load() == -42.5f);
+        assert(dy_driver.statistics().invalid == 0);
+        dy_driver.stop();
+    }
     // 未配置同济 ID 的旧协议串口仍须透传任意字节。
     Pty raw; Scheduler raw_scheduler; auto raw_config=config(raw.slave);
     raw_config["telemetry_gimbal_id"]=-1;raw_config["telemetry_shoot_id"]=-1;

@@ -26,7 +26,7 @@ public:
         unsigned int baud_rate = 115200, char_size = 8;
         std::string device_name;
         size_t read_buf_size = 4096;
-        int telemetry_gimbal_id = -1, telemetry_shoot_id = -1;
+        int telemetry_gimbal_id = -1, telemetry_shoot_id = -1, telemetry_small_yaw_id = -1;
         int frame_timeout_ms = 1000, idle_timeout_ms = 3000, reconnect_ms = 500;
         int command_tx_hz = 100, command_timeout_ms = 500;
         void load(const YAML::Node& c) {
@@ -36,6 +36,9 @@ public:
             read_buf_size = c["read_buf_size"].as<size_t>(4096);
             telemetry_gimbal_id = c["telemetry_gimbal_id"].as<int>(-1);
             telemetry_shoot_id = c["telemetry_shoot_id"].as<int>(-1);
+            telemetry_small_yaw_id = c["telemetry_small_yaw_id"]
+                ? c["telemetry_small_yaw_id"].as<int>(-1)
+                : -1;
             frame_timeout_ms = c["frame_timeout_ms"].as<int>(1000);
             idle_timeout_ms = c["idle_timeout_ms"].as<int>(3000);
             reconnect_ms = c["reconnect_ms"].as<int>(500);
@@ -46,12 +49,17 @@ public:
                 || frame_timeout_ms <= 0 || idle_timeout_ms <= 0 || reconnect_ms <= 0
                 || command_tx_hz <= 0 || command_tx_hz > 1000 || command_timeout_ms <= 0)
                 throw std::invalid_argument("invalid telemetry serial parameters (8-bit data required)");
-            const bool unknown = telemetry_gimbal_id == -1 && telemetry_shoot_id == -1;
-            const bool valid = telemetry_gimbal_id > 0 && telemetry_gimbal_id <= 32767
+            const bool unknown = telemetry_gimbal_id == -1 && telemetry_shoot_id == -1
+                && telemetry_small_yaw_id == -1;
+            const bool base_valid = telemetry_gimbal_id > 0 && telemetry_gimbal_id <= 32767
                 && telemetry_shoot_id > 0 && telemetry_shoot_id <= 32767
                 && telemetry_gimbal_id != telemetry_shoot_id;
-            if (!unknown && !valid)
-                throw std::invalid_argument("telemetry IDs must be distinct positive int16 values, or both -1");
+            const bool small_yaw_valid = telemetry_small_yaw_id == -1
+                || (telemetry_small_yaw_id > 0 && telemetry_small_yaw_id <= 32767
+                    && telemetry_small_yaw_id != telemetry_gimbal_id
+                    && telemetry_small_yaw_id != telemetry_shoot_id);
+            if (!unknown && !(base_valid && small_yaw_valid))
+                throw std::invalid_argument("telemetry IDs must be distinct positive int16 values, or -1 when unused");
         }
     } params_;
 
@@ -87,7 +95,10 @@ public:
         };
         active_ = params_;
         read_buf_.resize(active_.read_buf_size);
-        stream_ = TelemetryStream(std::chrono::milliseconds(active_.frame_timeout_ms));
+        stream_ = TelemetryStream(
+            std::chrono::milliseconds(active_.frame_timeout_ms),
+            TongjiTelemetry::expected_payload_size(active_.telemetry_small_yaw_id)
+        );
         stop_requested_ = false;
         thread_ = std::thread([this] { run(); });
     }
@@ -184,10 +195,12 @@ private:
         }
         ++connections_;
         AWAKENING_INFO(
-            "Serial connected: {} (telemetry RX id={}/{} + command TX)",
+            "Serial connected: {} (telemetry RX id={}/{}/{} payload={}B + command TX)",
             active_.device_name,
             active_.telemetry_gimbal_id,
-            active_.telemetry_shoot_id
+            active_.telemetry_shoot_id,
+            active_.telemetry_small_yaw_id,
+            TongjiTelemetry::expected_payload_size(active_.telemetry_small_yaw_id)
         );
         return true;
     }
@@ -320,8 +333,14 @@ private:
     ) {
         ++frames_;
         TongjiTelemetry state{};
-        const bool valid = TongjiTelemetry::decode(p, n, active_.telemetry_gimbal_id,
-                                                   active_.telemetry_shoot_id, state);
+        const bool valid = TongjiTelemetry::decode(
+            p,
+            n,
+            active_.telemetry_gimbal_id,
+            active_.telemetry_shoot_id,
+            state,
+            active_.telemetry_small_yaw_id
+        );
         if (!valid) ++invalid_;
         if (valid && telemetry_trace_) telemetry_trace_(state, p, n, now);
         if (valid) {
@@ -339,10 +358,14 @@ private:
         }
         if (now - last_log_ >= std::chrono::seconds(1)) {
             last_log_ = now;
-            if (valid)
-                AWAKENING_INFO("Telemetry RX: yaw_deg={} pitch_deg={} roll_deg={} mode_raw={} robot_id={} bullet_speed={}",
-                               state.yaw, state.pitch, state.roll, state.mode, state.robot_id, state.bullet_speed);
-            else
+            if (valid) {
+                if (state.has_small_yaw)
+                    AWAKENING_INFO("Telemetry RX: yaw_deg={} pitch_deg={} roll_deg={} small_yaw_deg={} mode_raw={} robot_id={} bullet_speed={}",
+                                   state.yaw, state.pitch, state.roll, state.small_yaw, state.mode, state.robot_id, state.bullet_speed);
+                else
+                    AWAKENING_INFO("Telemetry RX: yaw_deg={} pitch_deg={} roll_deg={} mode_raw={} robot_id={} bullet_speed={}",
+                                   state.yaw, state.pitch, state.roll, state.mode, state.robot_id, state.bullet_speed);
+            } else
                 AWAKENING_WARN("Telemetry unparsed/rejected: check configured IDs, layout and values; no CRC exists in this protocol");
         }
         if (!valid) return std::nullopt;

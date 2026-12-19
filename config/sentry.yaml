@@ -12,6 +12,9 @@ serial:
   # 已核对 control-2026 固件的状态回传注册 ID（master_process.c 的 InitParam）。
   telemetry_gimbal_id: 1
   telemetry_shoot_id: 2
+  # 可选：双 Yaw 云台小 Yaw 相对大 Yaw 编码器角（deg，float）的回传 ID。
+  # -1 = 老固件 30B 帧（只有 id1+id2）；固件 InitParam 注册 id3 后改为 3（36B 帧），无需重编译。
+  telemetry_small_yaw_id: -1
   frame_timeout_ms: 1000
   idle_timeout_ms: 3000
   reconnect_ms: 500
@@ -22,6 +25,14 @@ record:
  enable: false
 
 tf:
+  # 非同轴双 Yaw 偏心补偿（大 Pitch 限位固定、IMU 装在发射头上）。
+  # 电控固件升级回传 id3(small_yaw_deg) 后，将 serial.telemetry_small_yaw_id 改为 3 且 enable 改为 true。
+  dual_yaw:
+    enable: false
+    small_yaw_in_big_yaw: [0.1150, 0.0, 0.0440]
+    gimbal_in_small_yaw: [-0.1057, 0.0, 0.1340]
+    small_yaw_sign: 1.0
+    small_yaw_offset_deg: 0.0
   camera_in_gimbal:
     t: [0.13089617453251859, 0.0038468007459533785, 0.094139945222010288]
     # 旧标定的 camera(CV)->gimbal 已扣除框架内置的 R_CV2PHYSICS。
